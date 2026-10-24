@@ -39,3 +39,10 @@
 .recording-spinner{width:28px;height:28px;border:3px solid #ffffff30;border-top-color:#9abaff;border-radius:50%;animation:preview-spin .9s linear infinite}
 /* The next minute buffers in a spare video stacked under the one showing. */
 .cam video.spare{position:absolute;inset:0;opacity:0;pointer-events:none}
+.viewer-rail>.camera-choice:first-child{margin-inline-start:auto}
+.viewer-rail>.camera-choice:last-child{margin-inline-end:auto}
+.cam .scrub-frame{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;pointer-events:none}
+.cam .scrub-frame[hidden]{display:none}
+.scrub-status{position:absolute;left:50%;bottom:88px;transform:translateX(-50%);padding:5px 10px;border-radius:6px;background:#131820dd;color:#fff;font-size:12px;z-index:5;max-width:calc(100% - 24px);text-align:center;pointer-events:none}
+.scrub-status:empty{display:none}
+@media(max-width:860px){.scrub-status{bottom:124px;font-size:11px}}

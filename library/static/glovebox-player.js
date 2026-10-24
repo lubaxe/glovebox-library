@@ -75,7 +75,7 @@ function unload(v) {
   v.removeAttribute('src');
   v.load();
 }
-const telemetryURL = (file) => '/api/telemetry/' + encodeURIComponent(file.snapshot) + '/' + file.path.split('/').map(encodeURIComponent).join('/');
+const telemetryURL = (file) => '/api/telemetry/' + encodeURIComponent(file.snapshot) + '/' + file.path.split('/').map(encodeURIComponent).join('/') + '?v=' + encodeURIComponent(file.revision || '');
 
 const clipBytes = clips => clips.reduce((n,c) => n + Object.values(c.cameras).reduce((m,f) => m + f.size,0),0);
 function mediaURL(file, download) { return file.url + (download ? "?download=1" : "?layout=3"); }
@@ -88,11 +88,20 @@ const player = {
   playing: false,
   speed: 1,
   scrubbing: false,
+  seekTarget: null,
+  seekListeners: [],
 
   open(name, pageTitle, clips, start, title, sub, backTo, zipURL) {
     const view = $('#player-tpl').content.firstElementChild.cloneNode(true);
     page(name, pageTitle, view);
     this.clips = clips;
+    this.i = start;
+    this.previewCache = new window.GloveboxScrub.PreviewCache();
+    this.previewRequests = new Set();
+    this.telemetryQueue = new window.GloveboxScrub.WorkQueue(2, 1);
+    this.telemetryWarmController = new AbortController();
+    this.scrubCanvases = {};
+    $('.viewer-stage').append(el('div', { id: 'scrub-status', class: 'scrub-status', role: 'status' }));
     $('#back').href = backTo;
     $('#player-title').textContent = title;
     $('#player-sub').replaceChildren(...sub);
@@ -121,7 +130,11 @@ const player = {
       v.addEventListener('ended', () => this.onEnded(v));
       v.addEventListener('loadedmetadata', () => { v.playbackRate = this.speed; });
       v.addEventListener('loadeddata', () => this.videos[cam] === v && this.drawThumbnails(true));
-      v.addEventListener('seeked', () => this.videos[cam] === v && this.drawThumbnails(true));
+      v.addEventListener('seeked', () => {
+        if (this.videos[cam] !== v) return;
+        this.finishCameraSeek(v);
+        this.drawThumbnails(true);
+      });
       v.addEventListener('error', () => this.recover(cam, v));
       // Each thumbnail follows its own camera frame by frame, at the same
       // rate as the picture.
@@ -138,8 +151,9 @@ const player = {
       this.videos[cam] = video(cam);
       this.spares[cam] = video(cam);
       this.spares[cam].classList.add('spare');
+      this.scrubCanvases[cam] = el('canvas', { class: 'scrub-frame', width: '240', height: '136', hidden: true, 'aria-hidden': 'true' });
       return el('div', { class: 'cam', 'data-cam': cam, onclick: () => this.focus(cam) },
-        this.videos[cam], this.spares[cam], el('span', { class: 'label' }, CAMERA_NAMES[cam] || cam));
+        this.videos[cam], this.spares[cam], this.scrubCanvases[cam], el('span', { class: 'label' }, CAMERA_NAMES[cam] || cam));
     }));
     this.buildCameraRail();
     $('#viewer-info').addEventListener('click', () => {
@@ -177,14 +191,30 @@ const player = {
     this.offsets = clips.map((c) => (carTime(c.start).getTime() - first) / 1000);
     this.duration = this.offsets[this.offsets.length - 1] + 60;
     const scrub = $('#scrub');
+    scrub.setAttribute('aria-label', 'Recording position');
+    scrub.title = 'Drag to scrub through the recording';
     scrub.max = this.duration;
     scrub.value = this.offsets[start];
-    scrub.addEventListener('input', () => { this.scrubbing = true; });
-    scrub.addEventListener('change', () => { this.scrubbing = false; this.seek(Number(scrub.value)); });
+    scrub.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      this.beginScrub();
+      scrub.setPointerCapture(event.pointerId);
+    });
+    scrub.addEventListener('input', () => {
+      this.beginScrub();
+      this.previewScrub(Number(scrub.value));
+    });
+    for (const event of ['change', 'pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
+      scrub.addEventListener(event, () => this.finishScrub());
+    }
     this.load(start, false);
+    this.warmPlayback();
   },
 
-  load(i, autoplay) {
+  load(i, autoplay, keepPreview = false) {
+    this.cancelSeek();
+    if (!keepPreview) this.clearScrubPreview();
+    this.pause();
     this.stopFrameUpdates();
     // The next minute is already buffered in the spares: show those instead
     // of starting over, so the drive continues without a blank frame.
@@ -224,8 +254,10 @@ const player = {
     this.drawThumbnails(true);
     this.startFrameUpdates();
     this.loadTelemetry(clip);
+    this.watchCameras();
     $('#prev').disabled = i === 0;
     $('#next').disabled = i + 1 >= this.clips.length;
+    this.warmPlayback();
     if (autoplay) this.play();
   },
 
@@ -279,6 +311,14 @@ const player = {
   },
 
   stop() {
+    this.previewCache?.dispose();
+    clearTimeout(this.cameraWatch);
+    this.telemetryWarmController?.abort();
+    this.telemetryQueue?.dispose();
+    this.scrubPosition = null;
+    this.cancelSeek();
+    this.scrubbing = false;
+    this.resumeAfterScrub = false;
     this.stopFrameUpdates();
     this.telemetryController?.abort();
     this.telemetrySamples = [];
@@ -294,7 +334,7 @@ const player = {
   // running them a little faster or slower; seeking stalls a camera while it
   // refills its decoder, so it's only for big jumps or while paused.
   onTime(v) {
-    if (v !== this.master) return;
+    if (v !== this.master || this.seekTarget !== null || this.scrubbing) return;
     for (const other of this.active()) {
       if (other === v || other.readyState < 2) continue;
       const drift = other.currentTime - v.currentTime;
@@ -314,7 +354,7 @@ const player = {
   },
 
   onEnded(v) {
-    if (v !== this.master) return;
+    if (v !== this.master || this.scrubbing || this.seekTarget !== null) return;
     if (this.i + 1 < this.clips.length) this.load(this.i + 1, true);
     else this.pause();
   },
@@ -337,18 +377,43 @@ const player = {
   },
 
   // A decoder can fail when the browser runs short of them (six cameras plus
-  // the next minute buffering). One reload, at the same moment, recovers;
-  // a file that really is damaged keeps its error.
+  // the next minute buffering), and a request can drop while the server is
+  // busy. A few reloads, at the same moment, recover; a file that really is
+  // damaged keeps its error.
   recover(cam, v) {
     const src = v.getAttribute('src');
-    if (this.videos[cam] !== v || v.error?.code !== MediaError.MEDIA_ERR_DECODE || !src || v.dataset.retried === src) return;
+    if (this.videos[cam] !== v || !v.error || !src) return;
+    if (v.dataset.retried !== src) { v.dataset.retried = src; v.dataset.retries = '0'; }
+    const retries = Number(v.dataset.retries) || 0;
+    if (retries >= 3) return;
+    v.dataset.retries = String(retries + 1);
     const at = v.currentTime;
-    v.dataset.retried = src;
-    v.src = src;
+    setTimeout(() => {
+      if (this.videos[cam] === v && v.getAttribute('src') === src) this.reloadCamera(v, at);
+    }, 500 * (retries + 1));
+  },
+
+  reloadCamera(v, at) {
+    v.src = v.getAttribute('src');
     v.addEventListener('loadedmetadata', () => {
       v.currentTime = this.master && this.master !== v ? this.master.currentTime : at;
       if (this.playing && this.active().includes(v)) v.play().catch(() => {});
     }, { once: true });
+  },
+
+  // A camera can also stall without an error, its request stuck behind the
+  // others. One still without a picture a while after loading or seeking is
+  // reloaded once.
+  watchCameras() {
+    clearTimeout(this.cameraWatch);
+    this.cameraWatch = setTimeout(() => {
+      for (const v of this.active()) {
+        const src = v.getAttribute('src');
+        if (!src || v.readyState >= 2 || v.error || v.dataset.stalled === src) continue;
+        v.dataset.stalled = src;
+        this.reloadCamera(v, v.currentTime);
+      }
+    }, 8000);
   },
 
   // Drops a prepared minute whose cameras no longer match what's watched.
@@ -359,32 +424,202 @@ const player = {
 
   // Position in the recording, in seconds of real time from its first clip.
   position() {
-    return (this.offsets?.[this.i] || 0) + (this.master?.currentTime || 0);
+    return (this.scrubbing ? this.scrubPosition : null) ?? this.seekTarget ?? ((this.offsets?.[this.i] || 0) + (this.master?.currentTime || 0));
   },
 
-  seek(seconds) {
-    seconds = Math.max(0, Math.min(seconds, this.duration - 0.1));
-    let k = 0;
-    while (k + 1 < this.clips.length && this.offsets[k + 1] <= seconds) k++;
-    const offset = seconds - this.offsets[k];
-    // only the cameras streaming; the others catch up when they're shown
-    const apply = () => {
-      for (const v of this.active()) v.currentTime = Math.min(offset, (v.duration || 60) - 0.1);
-    };
-    if (k !== this.i) {
-      const playing = this.playing;
-      this.load(k, false);
-      const ready = () => { apply(); if (playing) this.play(); };
-      // A prepared minute already has its metadata.
-      if (this.master?.readyState >= 1) ready();
-      else this.master?.addEventListener('loadedmetadata', ready, { once: true });
-    } else {
-      apply();
+  beginScrub() {
+    if (this.scrubbing) return;
+    this.resumeAfterScrub = this.playing;
+    this.scrubPosition = this.position();
+    this.cancelSeek();
+    this.scrubbing = true;
+    this.pause();
+    this.discardPrepared();
+    this.previewScrub(this.scrubPosition);
+  },
+
+  finishScrub() {
+    if (!this.scrubbing) return;
+    this.scrubbing = false;
+    this.scrubPosition = null;
+    this.seek(Number($('#scrub').value));
+    if (!this.previewTargets?.size) this.clearScrubPreview();
+    else this.setScrubStatus('Loading full-quality frame...');
+    const resume = this.resumeAfterScrub;
+    this.resumeAfterScrub = false;
+    if (resume) this.play();
+  },
+
+  cancelSeek() {
+    for (const [video, listener] of this.seekListeners) video.removeEventListener('loadedmetadata', listener);
+    this.seekListeners = [];
+    this.seekTarget = null;
+    this.previewTargets?.clear();
+  },
+
+  setScrubStatus(message) {
+    const status = $('#scrub-status');
+    if (status) status.textContent = message;
+  },
+
+  clearScrubPreview() {
+    for (const canvas of Object.values(this.scrubCanvases || {})) canvas.hidden = true;
+    this.setScrubStatus('');
+  },
+
+  finishCameraSeek(video) {
+    const target = this.previewTargets?.get(video);
+    if (!target || video.seeking || Math.abs(video.currentTime - target.offset) >= 0.15) return;
+    this.previewTargets.delete(video);
+    const canvas = this.scrubCanvases?.[target.camera];
+    if (canvas && !this.scrubbing) canvas.hidden = true;
+    if (video === this.master) {
+      this.seekTarget = null;
+      this.updateClock(video.currentTime);
+    }
+    if (!this.previewTargets.size && !this.scrubbing) this.setScrubStatus('');
+  },
+
+  scrubPlaceholder(canvas, message) {
+    canvas.width = 240;
+    canvas.height = 136;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#111722';
+    context.fillRect(0, 0, 240, 136);
+    context.fillStyle = '#aab7c9';
+    context.font = '12px sans-serif';
+    context.textAlign = 'center';
+    context.fillText(message, 120, 68);
+    canvas.hidden = false;
+  },
+
+  previewScrub(seconds) {
+    const location = window.GloveboxScrub.locate(this.offsets, this.duration, seconds);
+    if (!location || !this.scrubbing) return;
+    this.scrubPosition = location.seconds;
+    const clip = this.clips[location.index];
+    this.updateClock(location.offset, location.index);
+    const cameras = this.selectedCamera === 'grid' ? this.cams : [this.selectedCamera];
+    let ready = 0;
+    let available = 0;
+    for (const camera of cameras) {
+      const file = clip.cameras[camera];
+      const canvas = this.scrubCanvases[camera];
+      if (!canvas) continue;
+      if (!file) {
+        this.scrubPlaceholder(canvas, 'Camera not recorded');
+        continue;
+      }
+      available++;
+      const sheet = this.previewCache.read(file);
+      if (sheet) {
+        const crop = window.GloveboxScrub.frame(sheet, location.offset);
+        canvas.width = crop.width;
+        canvas.height = crop.height;
+        canvas.getContext('2d').drawImage(sheet.image, crop.x, crop.y, crop.width, crop.height, 0, 0, crop.width, crop.height);
+        canvas.hidden = false;
+        ready++;
+      } else {
+        this.scrubPlaceholder(canvas, 'Preparing scrub preview...');
+        const key = telemetryURL(file);
+        if (!this.previewRequests.has(key)) {
+          this.previewRequests.add(key);
+          const cache = this.previewCache;
+          cache.request(file, true).then(result => {
+            if (cache !== this.previewCache) return;
+            this.previewRequests.delete(key);
+            if (!this.scrubbing) return;
+            if (result) this.previewScrub(this.scrubPosition);
+            else if (window.GloveboxScrub.locate(this.offsets, this.duration, this.scrubPosition)?.index === location.index) {
+              this.scrubPlaceholder(canvas, 'Preview unavailable');
+              this.setScrubStatus('Scrub preview unavailable; release to seek full-quality video');
+            }
+          });
+        }
+      }
+    }
+    this.setScrubStatus(ready === available && available ? 'Fast preview - release for full quality' : available ? 'Preparing this minute\'s scrub preview...' : 'No camera file at this position');
+    const controller = this.telemetryWarmController;
+    const file = clip.cameras.front || Object.values(clip.cameras)[0];
+    if (file && !this.telemetryForClip(clip)) {
+      this.requestTelemetry(file, true).then(() => {
+        if (controller !== this.telemetryWarmController || !this.scrubbing) return;
+        const current = window.GloveboxScrub.locate(this.offsets, this.duration, this.scrubPosition);
+        if (current?.index === location.index) this.updateClock(current.offset, current.index);
+      });
     }
   },
 
-  updateClock(offset) {
-    const clip = this.clips[this.i];
+  warmPlayback() {
+    if (!this.previewCache || !this.clips.length) return;
+    const cache = this.previewCache;
+    const ordered = [...this.clips.slice(this.i), ...this.clips.slice(0, this.i).reverse()].slice(0, 256);
+    const camera = this.selectedCamera === 'grid' ? 'front' : this.selectedCamera;
+    for (const clip of ordered) {
+      const file = clip.cameras[camera] || (this.selectedCamera === 'grid' ? Object.values(clip.cameras)[0] : null);
+      if (file) cache.prepare(file);
+      this.prefetchTelemetry(clip);
+    }
+    const current = this.clips[this.i];
+    const files = this.selectedCamera === 'grid' ? Object.values(current.cameras) : [current.cameras[camera]].filter(Boolean);
+    if (files.some(file => !cache.isPrepared(file)) && !this.scrubbing) this.setScrubStatus('Preparing fast scrub previews...');
+    for (const file of files) {
+      cache.request(file, true).then(result => {
+        if (cache !== this.previewCache || this.scrubbing || this.previewTargets?.size || this.clips[this.i] !== current) return;
+        this.setScrubStatus(result ? '' : 'Scrub preview unavailable for this minute');
+      });
+    }
+    const next = this.clips[this.i + 1];
+    const nextFile = next?.cameras[camera] || (this.selectedCamera === 'grid' && next ? Object.values(next.cameras)[0] : null);
+    if (nextFile) cache.request(nextFile);
+  },
+
+  seek(seconds) {
+    if (!this.clips.length || !Number.isFinite(seconds)) return;
+    this.cancelSeek();
+    seconds = Math.max(0, Math.min(seconds, this.duration - 0.1));
+    let k = 0;
+    while (k + 1 < this.clips.length && this.offsets[k + 1] <= seconds) k++;
+    const playing = this.playing;
+    if (k !== this.i) this.load(k, false, true);
+    this.seekTarget = seconds;
+    const offset = seconds - this.offsets[k];
+    $('#scrub').value = seconds;
+    this.updateClock(offset);
+    const videos = this.active();
+    this.previewTargets ||= new Map();
+    for (const video of videos) {
+      const camera = this.cams.find(camera => this.videos[camera] === video);
+      this.previewTargets.set(video, {camera, offset});
+    }
+    for (const camera of this.cams) {
+      if (!this.clips[k].cameras[camera] && this.scrubCanvases?.[camera]) this.scrubCanvases[camera].hidden = true;
+    }
+    for (const video of videos) {
+      const apply = () => {
+        const end = Number.isFinite(video.duration) ? Math.max(0, video.duration - 0.1) : offset;
+        const target = Math.min(offset, end);
+        this.previewTargets.get(video).offset = target;
+        if (video === this.master) {
+          this.seekTarget = this.offsets[k] + target;
+          if (!this.scrubbing) $('#scrub').value = this.seekTarget;
+          this.updateClock(target);
+        }
+        video.currentTime = target;
+        this.finishCameraSeek(video);
+      };
+      if (video.readyState >= 1) apply();
+      else {
+        video.addEventListener('loadedmetadata', apply, { once: true });
+        this.seekListeners.push([video, apply]);
+      }
+    }
+    if (playing && !this.scrubbing) this.play();
+    this.watchCameras();
+  },
+
+  updateClock(offset, index = this.i) {
+    const clip = this.clips[index];
     if (clip) {
       const date = new Date(carTime(clip.start).getTime() + offset * 1000);
       const second = Math.floor(date.getTime() / 1000);
@@ -394,8 +629,14 @@ const player = {
         $('#viewer-time').textContent = date.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
         $('#viewer-time').dateTime = date.toISOString();
       }
-      this.renderTelemetry(offset);
-      this.drawThumbnails();
+      $('#scrub').setAttribute('aria-valuetext', fmtClock(date));
+      if (this.scrubbing) {
+        const recorded = this.telemetryForClip(clip);
+        this.renderTelemetry(offset, recorded?.samples || [], recorded ? '' : 'Preparing recorded telemetry...');
+      } else {
+        this.renderTelemetry(offset);
+        this.drawThumbnails();
+      }
     }
   },
 
@@ -406,7 +647,7 @@ const player = {
     const draw = (_now, frame) => {
       if (this.frameVideo !== video || !this.clips.length) return;
       this.lastFrameAt = performance.now();
-      this.updateClock(frame.mediaTime);
+      if (!this.scrubbing && this.seekTarget === null) this.updateClock(frame.mediaTime);
       this.frameRequest = video.requestVideoFrameCallback(draw);
     };
     this.frameRequest = video.requestVideoFrameCallback(draw);
@@ -464,21 +705,47 @@ const player = {
   cacheTelemetry(url, result) {
     this.telemetryCache ||= new Map();
     this.telemetryCache.set(url, result);
-    while (this.telemetryCache.size > 6) this.telemetryCache.delete(this.telemetryCache.keys().next().value);
+    while (this.telemetryCache.size > 12) this.telemetryCache.delete(this.telemetryCache.keys().next().value);
   },
 
-  // Reads the next minute's front-camera telemetry ahead, so the HUD carries
-  // on at the switch. The cache holds the pending promise; a failure leaves
-  // the minute to load as usual.
-  prefetchTelemetry(clip) {
-    const file = clip.cameras.front;
-    if (!file) return;
+  requestTelemetry(file, urgent = false) {
+    this.telemetryCache ||= new Map();
     const url = telemetryURL(file);
-    if (this.telemetryCache?.has(url)) return;
-    this.cacheTelemetry(url, fetch(url)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((result) => { if (result) this.cacheTelemetry(url, result); else this.telemetryCache.delete(url); return result; })
-      .catch(() => { this.telemetryCache.delete(url); return null; }));
+    const cached = this.telemetryCache.get(url);
+    if (cached) {
+      this.telemetryCache.delete(url);
+      this.telemetryCache.set(url, cached);
+      return Promise.resolve(cached);
+    }
+    const controller = this.telemetryWarmController;
+    if (!controller || controller.signal.aborted) return Promise.resolve(null);
+    return this.telemetryQueue.add(url, async () => {
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) return null;
+        const result = await response.json();
+        if (!result || (result.samples != null && !Array.isArray(result.samples)) || controller.signal.aborted || controller !== this.telemetryWarmController) return null;
+        result.samples ||= [];
+        this.cacheTelemetry(url, result);
+        return result;
+      } catch { return null; }
+    }, urgent);
+  },
+
+  telemetryForClip(clip) {
+    let empty = null;
+    for (const camera of ['front', ...this.cams.filter(camera => camera !== 'front')]) {
+      const file = clip.cameras[camera];
+      const result = file && this.telemetryCache?.get(telemetryURL(file));
+      if (result?.samples?.length) return result;
+      if (result) empty = result;
+    }
+    return empty;
+  },
+
+  prefetchTelemetry(clip) {
+    const file = clip.cameras.front || Object.values(clip.cameras)[0];
+    if (file) return this.requestTelemetry(file);
   },
 
   async loadTelemetry(clip) {
@@ -492,38 +759,33 @@ const player = {
     for (const camera of ['front', ...this.cams.filter(c => c !== 'front')]) {
       const file = clip.cameras[camera];
       if (!file) continue;
-      const url = telemetryURL(file);
       try {
-        let result = await this.telemetryCache.get(url);
-        if (!result) {
-          const response = await fetch(url, { signal: controller.signal });
-          if (!response.ok) continue;
-          result = await response.json();
-          this.cacheTelemetry(url, result);
-        }
+        const result = await this.requestTelemetry(file, true);
         if (controller.signal.aborted || this.clips[this.i] !== clip) return;
-        if (result.samples?.length) {
+        if (result?.samples?.length) {
           this.telemetrySamples = result.samples;
           this.telemetryState = '';
-          this.renderTelemetry(this.master?.currentTime || 0);
+          if (this.scrubbing) this.previewScrub(this.scrubPosition);
+          else this.renderTelemetry(this.master?.currentTime || 0);
           return;
         }
       } catch (error) { if (controller.signal.aborted) return; }
     }
     if (!controller.signal.aborted && this.clips[this.i] === clip) {
       this.telemetryState = 'No telemetry recorded in this clip';
-      this.renderTelemetry(this.master?.currentTime || 0);
+      if (this.scrubbing) this.previewScrub(this.scrubPosition);
+      else this.renderTelemetry(this.master?.currentTime || 0);
     }
   },
 
-  renderTelemetry(offset) {
+  renderTelemetry(offset, samples = this.telemetrySamples || [], state = this.telemetryState) {
     if (!$('#viewer-telemetry')) return;
-    const sample = window.GloveboxTelemetry.at(this.telemetrySamples || [], offset);
+    const sample = window.GloveboxTelemetry.at(samples, offset);
     // Called for every video frame; the HUD only changes with the sample.
-    const shown = [sample, this.speedUnit, this.telemetryState];
+    const shown = [sample, this.speedUnit, state];
     if ($('#viewer-details').hidden && this.lastSample !== undefined && shown.every((v, k) => v === this.lastSample[k])) return;
     this.lastSample = shown;
-    $('#hud-status').textContent = sample ? '' : this.telemetryState || 'No telemetry for this moment';
+    $('#hud-status').textContent = sample ? '' : state || 'No telemetry for this moment';
     $('#viewer-telemetry').classList.toggle('unavailable', !sample);
     $('#hud-speed').textContent = sample ? window.GloveboxTelemetry.speed(sample.speed_mps, this.speedUnit) : '—';
     $('#hud-gear').textContent = sample ? ['P', 'D', 'R', 'N'][sample.gear] || '?' : '—';
@@ -554,7 +816,7 @@ const player = {
         ['Heading', sample.heading.toFixed(1) + '°'],
         ['Acceleration X / Y / Z', [sample.accel_x, sample.accel_y, sample.accel_z].map(n => n.toFixed(2)).join(' / ') + ' m/s²'],
         ['Frame / schema', sample.frame + ' / v' + sample.version],
-      ] : [['Telemetry', this.telemetryState || 'No recorded sample at this moment']];
+      ] : [['Telemetry', state || 'No recorded sample at this moment']];
       $('#telemetry-details').replaceChildren(...rows.flatMap(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]));
     }
   },
@@ -574,6 +836,7 @@ const player = {
   focus(camera) {
     if (camera !== 'grid' && !this.cams.includes(camera)) return;
     this.selectedCamera = camera;
+    this.warmPlayback();
     $('#cams').classList.toggle('viewer-grid', camera === 'grid');
     for (const box of $('#cams').children) box.classList.toggle('main', box.dataset.cam === camera);
     for (const button of $('#camera-rail').children) button.setAttribute('aria-pressed', String(button.dataset.camera === camera));
@@ -603,4 +866,3 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowRight') player.seek(player.position() + 5);
   if (e.key === 'ArrowLeft') player.seek(player.position() - 5);
 });
-

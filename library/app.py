@@ -20,6 +20,10 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 from flask import Flask, Response, abort, jsonify, render_template, request, send_file, stream_with_context
+try:
+    from playback_cache import ScrubCache, TelemetryWarmer, cached_telemetry
+except ModuleNotFoundError:
+    from library.playback_cache import ScrubCache, TelemetryWarmer, cached_telemetry
 
 app = Flask(__name__, root_path=str(Path(__file__).resolve().parent))
 app.config['MAX_CONTENT_LENGTH'] = 16384
@@ -39,6 +43,8 @@ RECORDING_SERVER = os.environ.get('RECORDING_SERVER', '')
 preview_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='previews')
 preview_lock = threading.Lock()
 preview_jobs = {}
+scrub_cache = ScrubCache()
+telemetry_warmer = TelemetryWarmer()
 
 
 @contextmanager
@@ -331,6 +337,17 @@ def home():
 @app.get('/api/events')
 def events():
     records = catalog(request.args.get('refresh') == '1')
+    if RECORDING_SERVER:
+        paths = []
+        for event in sorted(records.values(), key=lambda event: event['date'], reverse=True)[:8]:
+            candidates = event['_videos']
+            path = next((path for path in candidates if path.name.endswith('-front.mp4')), candidates[0])
+            try:
+                paths.append(inside(path, RETAINED if event['kept'] else SOURCES))
+            except (OSError, ValueError):
+                continue
+        server = RECORDING_SERVER
+        telemetry_warmer.enqueue(paths, DATA / 'telemetry', lambda path: fetch_telemetry(path, server))
     return jsonify(sorted(({k: v for k, v in e.items() if not k.startswith('_')}
                            for e in records.values()), key=lambda e: e['date'], reverse=True))
 
@@ -340,15 +357,23 @@ def videos(event_id):
     event = find_event(event_id)
     if event is None:
         abort(404)
-    return jsonify([{'name': p.name, 'url': f'/media/{event_id}/{i}', 'snapshot': event_id,
-                     'path': str(i), 'size': p.stat().st_size} for i, p in enumerate(event['_videos'])])
+    descriptors = []
+    for index, path in enumerate(event['_videos']):
+        stat = path.stat()
+        descriptors.append({'name': path.name, 'url': f'/media/{event_id}/{index}', 'snapshot': event_id,
+                            'path': str(index), 'size': stat.st_size,
+                            'revision': f'{stat.st_size}-{stat.st_mtime_ns}'})
+    return jsonify(descriptors)
 
 
 def recording_file(event_id, index):
     event = find_event(event_id)
     if event is None or index < 0 or index >= len(event['_videos']):
         abort(404)
-    return inside(event['_videos'][index], RETAINED if event['kept'] else SOURCES)
+    try:
+        return inside(event['_videos'][index], RETAINED if event['kept'] else SOURCES)
+    except (OSError, ValueError):
+        abort(404)
 
 
 @app.get('/api/telemetry/<event_id>/<int:index>')
@@ -357,12 +382,43 @@ def telemetry(event_id, index):
     if not RECORDING_SERVER:
         return jsonify(samples=[], duration=0)
     try:
-        with urlopen(RECORDING_SERVER + '/telemetry?' + urlencode({'path': str(path)}), timeout=35) as result:
-            return Response(result.read(), mimetype='application/json', headers={'Cache-Control': 'private, max-age=3600'})
+        value = cached_telemetry(path, DATA / 'telemetry', lambda: fetch_telemetry(path, RECORDING_SERVER))
+        return Response(json.dumps(value), mimetype='application/json', headers={'Cache-Control': 'private, max-age=3600'})
     except HTTPError as exc:
         return jsonify(error='No readable recorded telemetry'), exc.code
-    except (OSError, URLError):
+    except (OSError, URLError, ValueError):
         return jsonify(error='Recorded telemetry is temporarily unavailable'), 503
+
+
+def fetch_telemetry(path, server):
+    with urlopen(server + '/telemetry?' + urlencode({'path': str(path)}), timeout=35) as result:
+        return json.loads(result.read())
+
+
+@app.get('/api/scrub/<event_id>/<int:index>')
+def scrub(event_id, index):
+    path = recording_file(event_id, index)
+    try:
+        state = scrub_cache.status(path, DATA / 'scrub', retry=request.args.get('retry') == '1')
+    except OSError:
+        state = {'state': 'unavailable'}
+    if state['state'] == 'ready':
+        state = dict(state, url=f'/api/scrub/{event_id}/{index}/image')
+    return jsonify(state), 202 if state['state'] in {'queued', 'loading'} else 200, {'Cache-Control': 'private, no-cache'}
+
+
+@app.get('/api/scrub/<event_id>/<int:index>/image')
+def scrub_image(event_id, index):
+    path = recording_file(event_id, index)
+    try:
+        image = scrub_cache.image(path, DATA / 'scrub')
+    except OSError:
+        abort(404)
+    if image is None:
+        abort(404)
+    response = send_file(image, conditional=True, mimetype='image/jpeg')
+    response.headers['Cache-Control'] = 'private, no-cache'
+    return response
 
 
 @app.get('/media/<event_id>/<int:index>')
@@ -478,7 +534,7 @@ def source():
     output = io.BytesIO()
     root = Path(__file__).parent
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for name in ['app.py', 'start.py', 'entrypoint.sh', 'Dockerfile', 'requirements.txt', 'LICENSE', 'NOTICE.md', 'VIEWER.md']:
+        for name in ['app.py', 'playback_cache.py', 'start.py', 'entrypoint.sh', 'Dockerfile', 'requirements.txt', 'LICENSE', 'NOTICE.md', 'VIEWER.md']:
             archive.write(root / name, name)
         for folder in ['static', 'templates', 'recording']:
             for path in (root / folder).rglob('*'):

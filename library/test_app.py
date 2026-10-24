@@ -6,11 +6,17 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from concurrent.futures import Future, ThreadPoolExecutor
+import io
+import subprocess
+import threading
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 spec = importlib.util.spec_from_file_location('library_app', Path(__file__).with_name('app.py'))
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+playback = importlib.import_module(module.ScrubCache.__module__)
 
 
 class RetentionTests(unittest.TestCase):
@@ -223,6 +229,260 @@ class RetentionTests(unittest.TestCase):
         target, video = module.preview_file(event)
         self.assertEqual(target.suffix, '.jpg')
         self.assertIsNotNone(video)
+
+    def playback_video(self):
+        path = self.clip('local/RecentClips/2026-10-15_12-00-00-front.mp4')
+        event = self.events()[0]
+        return path, event['id']
+
+    def test_video_descriptor_revision_tracks_source_changes(self):
+        path, event_id = self.playback_video()
+        url = f'/api/events/{event_id}/videos'
+        first = self.client.get(url).json[0]
+        stat = path.stat()
+        self.assertEqual(first['revision'], f'{stat.st_size}-{stat.st_mtime_ns}')
+        path.write_bytes(path.read_bytes() + b'new-upload')
+        second = self.client.get(url).json[0]
+        self.assertNotEqual(first['revision'], second['revision'])
+        self.assertEqual(second['size'], path.stat().st_size)
+
+    def test_events_prewarm_only_eight_newest_primary_files(self):
+        records = {}
+        for index in range(12):
+            front = self.clip(f'local/RecentClips/{index}-front.mp4')
+            back = self.clip(f'local/RecentClips/{index}-back.mp4')
+            records[str(index)] = {'date': f'{index:02}', 'kept': False, '_videos': [back, front]}
+        with patch.object(module, 'catalog', return_value=records), patch.object(
+                module, 'RECORDING_SERVER', 'http://helper'), patch.object(module.telemetry_warmer, 'enqueue') as enqueue:
+            self.assertEqual(self.client.get('/api/events').status_code, 200)
+            paths, directory, fetch = enqueue.call_args.args
+            self.assertEqual([path.name for path in paths], [f'{index}-front.mp4' for index in range(11, 3, -1)])
+            self.assertEqual(directory, module.DATA / 'telemetry')
+            with patch.object(module, 'urlopen', return_value=self.helper_response({'samples': [], 'duration': 1})):
+                self.assertEqual(fetch(paths[0]), {'samples': [], 'duration': 1})
+        with patch.object(module.telemetry_warmer, 'enqueue') as enqueue:
+            self.client.get('/api/events')
+            enqueue.assert_not_called()
+
+    def test_telemetry_warmer_is_bounded_and_deduplicates(self):
+        paths = [self.clip(f'local/RecentClips/{index}-front.mp4') for index in range(12)]
+        warmer = playback.TelemetryWarmer()
+        self.addCleanup(warmer.pool.shutdown)
+        pending = Future()
+        with patch.object(warmer.pool, 'submit', return_value=pending) as submit:
+            warmer.enqueue(paths, module.DATA / 'telemetry', Mock())
+            warmer.enqueue(paths, module.DATA / 'telemetry', Mock())
+            self.assertEqual(submit.call_count, 8)
+            self.assertEqual(len(warmer.jobs), 8)
+            self.assertEqual(warmer.pool._max_workers, 1)
+            pending.set_result(None)
+            warmer.enqueue(paths[8:], module.DATA / 'telemetry', Mock())
+            self.assertEqual(len(warmer.jobs), 4)
+
+    def test_telemetry_warmer_populates_foreground_cache_without_caching_failures(self):
+        path, _ = self.playback_video()
+        warmer = playback.TelemetryWarmer()
+        self.addCleanup(warmer.pool.shutdown)
+        fetch = Mock(return_value={'samples': [], 'duration': 1})
+        warmer.warm(path, module.DATA / 'telemetry', fetch)
+        value = playback.cached_telemetry(path, module.DATA / 'telemetry', Mock(side_effect=AssertionError('cache missed')))
+        self.assertEqual(value['duration'], 1)
+        path.write_bytes(path.read_bytes() + b'new')
+        warmer.warm(path, module.DATA / 'telemetry', Mock(side_effect=URLError('offline')))
+        self.assertEqual(len(list((module.DATA / 'telemetry').glob('*.json'))), 1)
+
+    def helper_response(self, value):
+        return io.BytesIO(json.dumps(value).encode())
+
+    def test_telemetry_persists_success_and_empty_samples(self):
+        path, event_id = self.playback_video()
+        url = f'/api/telemetry/{event_id}/0'
+        for value in [{'samples': [{'time': 1, 'speed_mps': 3}], 'duration': 2},
+                      {'samples': [], 'duration': 0}]:
+            path.write_bytes(path.read_bytes() + b'x')
+            with patch.object(module, 'RECORDING_SERVER', 'http://helper'), patch.object(
+                    module, 'urlopen', return_value=self.helper_response(value)) as upstream:
+                first = self.client.get(url)
+                self.assertEqual(first.json, value)
+                self.assertEqual(first.headers['Cache-Control'], 'private, max-age=3600')
+                self.assertEqual(self.client.get(url).json, value)
+                upstream.assert_called_once()
+            self.assertEqual(playback.cached_telemetry(path, module.DATA / 'telemetry',
+                                                      Mock(side_effect=AssertionError('cache missed'))), value)
+
+    def test_telemetry_changed_source_invalidates_cache(self):
+        path, event_id = self.playback_video()
+        url = f'/api/telemetry/{event_id}/0'
+        with patch.object(module, 'RECORDING_SERVER', 'http://helper'), patch.object(
+                module, 'urlopen', side_effect=[self.helper_response({'samples': [], 'duration': 1}),
+                                               self.helper_response({'samples': [], 'duration': 2})]) as upstream:
+            self.assertEqual(self.client.get(url).json['duration'], 1)
+            previous = path.stat()
+            os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000))
+            self.assertEqual(self.client.get(url).json['duration'], 2)
+            self.assertEqual(upstream.call_count, 2)
+
+    def test_telemetry_errors_are_not_cached(self):
+        _, event_id = self.playback_video()
+        url = f'/api/telemetry/{event_id}/0'
+        errors = [URLError('offline'), HTTPError('http://helper', 422, 'bad file', {}, None),
+                  io.BytesIO(b'not json'), self.helper_response({'error': 'busy'})]
+        with patch.object(module, 'RECORDING_SERVER', 'http://helper'):
+            for error in errors:
+                with patch.object(module, 'urlopen', side_effect=error if isinstance(error, Exception) else None,
+                                  return_value=error):
+                    self.assertIn(self.client.get(url).status_code, {422, 503})
+                self.assertFalse(list((module.DATA / 'telemetry').glob('*.json')))
+            with patch.object(module, 'urlopen', return_value=self.helper_response({'samples': [], 'duration': 0})):
+                self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_telemetry_mutating_source_is_not_published(self):
+        path, _ = self.playback_video()
+        def fetch():
+            path.write_bytes(b'changed')
+            return {'samples': [], 'duration': 1}
+        with self.assertRaises(OSError):
+            playback.cached_telemetry(path, module.DATA / 'telemetry', fetch)
+        self.assertFalse(list((module.DATA / 'telemetry').glob('*.json')))
+
+    def test_telemetry_concurrent_requests_deduplicate(self):
+        path, _ = self.playback_video()
+        entered, release = threading.Event(), threading.Event()
+        def fetch():
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {'samples': [], 'duration': 1}
+        fetch_mock = Mock(side_effect=fetch)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = [pool.submit(playback.cached_telemetry, path, module.DATA / 'telemetry', fetch_mock)
+                    for _ in range(8)]
+            self.assertTrue(entered.wait(5))
+            release.set()
+            for job in jobs:
+                self.assertEqual(job.result(timeout=5)['duration'], 1)
+        fetch_mock.assert_called_once()
+        self.assertEqual(len(playback.telemetry_locks), 32)
+
+    def test_scrub_routes_lifecycle_and_source_invalidation(self):
+        path, event_id = self.playback_video()
+        cache = playback.ScrubCache()
+        self.addCleanup(cache.pool.shutdown)
+        future = Future()
+        url = f'/api/scrub/{event_id}/0'
+        directory = module.DATA / 'scrub'
+        key = playback.source_key(path)
+        metadata = dict(state='ready', width=240, height=136, columns=10,
+                        frames=122, interval=0.5, duration=61)
+        with patch.object(module, 'scrub_cache', cache), patch.object(cache.pool, 'submit', return_value=future):
+            self.assertEqual(self.client.get(url).status_code, 202)
+            self.assertEqual(self.client.get(url).json['state'], 'queued')
+            future.set_running_or_notify_cancel()
+            self.assertEqual(self.client.get(url).json['state'], 'loading')
+            directory.mkdir(parents=True)
+            (directory / (key + '.jpg')).write_bytes(b'\xff\xd8jpeg')
+            self.assertEqual(self.client.get(url + '/image').status_code, 404)
+            playback.atomic_json(directory / (key + '.json'), metadata)
+            future.set_result(True)
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json, dict(metadata, url=url + '/image'))
+            with self.client.get(url + '/image') as image:
+                self.assertEqual(image.data, b'\xff\xd8jpeg')
+                self.assertEqual(image.headers['Cache-Control'], 'private, no-cache')
+            restarted = playback.ScrubCache()
+            self.addCleanup(restarted.pool.shutdown)
+            self.assertEqual(restarted.status(path, directory), metadata)
+            path.write_bytes(path.read_bytes() + b'changed')
+            self.assertEqual(self.client.get(url + '/image').status_code, 404)
+            self.assertEqual(self.client.get(url).status_code, 202)
+
+    def test_scrub_failure_survives_restart_and_explicit_retry(self):
+        path, _ = self.playback_video()
+        cache = playback.ScrubCache()
+        self.addCleanup(cache.pool.shutdown)
+        directory = module.DATA / 'scrub'
+        with patch.object(playback, 'generate_sprite', return_value=False) as generate:
+            self.assertEqual(cache.status(path, directory)['state'], 'queued')
+            next(iter(cache.jobs.values())).result(timeout=5)
+            self.assertEqual(cache.status(path, directory)['state'], 'unavailable')
+            restarted = playback.ScrubCache()
+            self.addCleanup(restarted.pool.shutdown)
+            self.assertEqual(restarted.status(path, directory)['state'], 'unavailable')
+            self.assertEqual(restarted.status(path, directory, retry=True)['state'], 'queued')
+            next(iter(restarted.jobs.values())).result(timeout=5)
+            self.assertEqual(generate.call_count, 2)
+
+    def test_scrub_job_queue_is_bounded(self):
+        path, _ = self.playback_video()
+        cache = playback.ScrubCache()
+        self.addCleanup(cache.pool.shutdown)
+        pending = Future()
+        cache.jobs = {str(index): pending for index in range(playback.MAX_JOBS)}
+        with patch.object(cache.pool, 'submit') as submit:
+            self.assertEqual(cache.status(path, module.DATA / 'scrub')['state'], 'queued')
+            submit.assert_not_called()
+        self.assertEqual(len(cache.jobs), 64)
+        self.assertEqual(cache.pool._max_workers, 3)
+
+    def test_playback_routes_reject_unknown_index_encrypted_and_outside_paths(self):
+        path, event_id = self.playback_video()
+        self.clip('local/EncryptedClips/RecentClips/2026-10-15_12-00-00-front.mp4')
+        encrypted_id = hashlib.sha256(b'local/EncryptedClips/RecentClips/2026-10-15_12-00-00').hexdigest()
+        for prefix in ['/api/scrub/', '/api/telemetry/']:
+            for suffix in ['unknown/0', f'{event_id}/9999', f'{event_id}/-1', f'{encrypted_id}/0']:
+                self.assertEqual(self.client.get(prefix + suffix).status_code, 404)
+        self.assertEqual(self.client.get(f'/api/scrub/{encrypted_id}/0/image').status_code, 404)
+        with patch.object(module, 'find_event', return_value={'kept': False, '_videos': [module.DATA / 'outside.mp4']}):
+            self.assertEqual(self.client.get(f'/api/scrub/{event_id}/0').status_code, 404)
+            self.assertEqual(self.client.get(f'/api/telemetry/{event_id}/0').status_code, 404)
+        self.assertEqual(path.read_bytes(), b'origftyp-video')
+
+    def test_sprite_atomic_publication_and_command_bounds(self):
+        path, _ = self.playback_video()
+        directory = module.DATA / 'scrub'
+        key = playback.source_key(path)
+        def run(command, **kwargs):
+            if command[0] == 'ffprobe':
+                self.assertEqual(kwargs['timeout'], 10)
+                return subprocess.CompletedProcess(command, 0, b'{"format":{"duration":"1.5"}}')
+            self.assertLessEqual(kwargs['timeout'], 80)
+            self.assertEqual(command[command.index('-filter_threads') + 1], '1')
+            self.assertEqual(command[command.index('-threads') + 1], '1')
+            self.assertFalse((directory / (key + '.json')).exists())
+            self.assertFalse((directory / (key + '.jpg')).exists())
+            Path(command[-1]).write_bytes(b'\xff\xd8jpeg')
+            return subprocess.CompletedProcess(command, 0, stderr=b'[Parsed_showinfo_4] n: 0\n[Parsed_showinfo_4] n: 1\n[Parsed_showinfo_4] n: 2')
+        with patch.object(playback.subprocess, 'run', side_effect=run):
+            self.assertTrue(playback.generate_sprite(path, directory, key))
+        self.assertEqual(playback.read_json(directory / (key + '.json'))['frames'], 3)
+        self.assertFalse(list(directory.glob('*.pending*')))
+
+    def test_sprite_rejects_long_duration_and_changed_source(self):
+        path, _ = self.playback_video()
+        directory = module.DATA / 'scrub'
+        key = playback.source_key(path)
+        with patch.object(playback.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, b'{"format":{"duration":"121"}}')) as run:
+            self.assertFalse(playback.generate_sprite(path, directory, key))
+            self.assertEqual(run.call_count, 1)
+        def mutate(command, **kwargs):
+            if command[0] == 'ffprobe':
+                return subprocess.CompletedProcess(command, 0, b'{"format":{"duration":"0.5"}}')
+            Path(command[-1]).write_bytes(b'\xff\xd8jpeg')
+            path.write_bytes(b'changed')
+            return subprocess.CompletedProcess(command, 0, stderr=b'[Parsed_showinfo_4] n: 0')
+        with patch.object(playback.subprocess, 'run', side_effect=mutate):
+            self.assertFalse(playback.generate_sprite(path, directory, key))
+        self.assertFalse(list(directory.iterdir()))
+
+    def test_atomic_json_failure_preserves_previous_value(self):
+        target = module.DATA / 'telemetry' / 'atomic.json'
+        playback.atomic_json(target, {'old': True})
+        with patch.object(playback.os, 'replace', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                playback.atomic_json(target, {'new': True})
+        self.assertEqual(playback.read_json(target), {'old': True})
+        self.assertEqual(list(target.parent.iterdir()), [target])
 
 
 if __name__ == '__main__':

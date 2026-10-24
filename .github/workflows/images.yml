@@ -31,7 +31,7 @@ jobs:
         working-directory: library
       - run: python -m unittest test_import -v
         working-directory: importer
-      - run: node --test static/player.test.mjs
+      - run: node --test static/player.test.mjs static/scrub.test.mjs
         working-directory: library
 
   image:

@@ -5,3 +5,4 @@ keep/
 imports/
 __pycache__/
 *.pyc
+.venv/

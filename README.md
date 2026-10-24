@@ -56,6 +56,10 @@ All settings live in `.env`; see [`.env.example`](.env.example).
 
 ## Keep and organize
 
+Drag the playback timeline to scrub through an entire recording, including across minute boundaries. While dragging, the viewer draws cached low-resolution frames at half-second intervals instead of repeatedly seeking six full-resolution videos. The clock and recorded telemetry follow the selected position. On release, all available cameras seek to the precise position in the original footage; playback resumes only if it was already playing. The timeline also supports keyboard seeking.
+
+The app prepares scrub previews and telemetry in the background. A recording's first use may show a preparation message; subsequent visits reuse the on-disk cache in `DATA_PATH`. Previews are warmed for the selected camera, and a grid requests the other cameras as needed. Cached previews and telemetry are invalidated when a source file changes. Missing telemetry is still shown as unavailable, never invented. These caches use additional disk space and can be removed while the app is stopped; footage and notes are separate.
+
 Open a recording, add tags such as `incident, insurance` and a note, then choose **Save notes** or **Keep original footage**. The **Kept** page lists kept recordings even after the originals are cleaned up.
 
 - Saved and Sentry events keep every camera file in the event, plus its JSON and images.
@@ -110,7 +114,7 @@ Tests:
 pip install -r library/requirements.txt
 (cd library && python -m unittest test_app)
 (cd importer && python -m unittest test_import)
-node --test library/static/player.test.mjs
+node --test library/static/player.test.mjs library/static/scrub.test.mjs
 (cd library/recording && go test ./...)
 ```
 

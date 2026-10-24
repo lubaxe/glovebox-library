@@ -13,7 +13,7 @@ signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 try:
     processes.append(subprocess.Popen(['/usr/local/bin/recording-server']))
-    processes.append(subprocess.Popen(['gunicorn', '--bind', '0.0.0.0:8000', '--workers', '1', '--threads', '32', '--timeout', '1800', 'app:app']))
+    processes.append(subprocess.Popen(['gunicorn', '--bind', '0.0.0.0:8000', '--workers', '1', '--threads', '64', '--timeout', '1800', 'app:app']))
     while all(process.poll() is None for process in processes):
         time.sleep(.5)
 finally:
