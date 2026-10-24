@@ -348,6 +348,8 @@ def events():
                 continue
         server = RECORDING_SERVER
         telemetry_warmer.enqueue(paths, DATA / 'telemetry', lambda path: fetch_telemetry(path, server))
+    scrub_cache.warm([path for event in sorted(records.values(), key=lambda event: event['date'], reverse=True)
+                      for path in event_videos(event)], DATA / 'scrub')
     return jsonify(sorted(({k: v for k, v in e.items() if not k.startswith('_')}
                            for e in records.values()), key=lambda e: e['date'], reverse=True))
 
@@ -357,6 +359,7 @@ def videos(event_id):
     event = find_event(event_id)
     if event is None:
         abort(404)
+    scrub_cache.warm(event_videos(event), DATA / 'scrub', first=True)
     descriptors = []
     for index, path in enumerate(event['_videos']):
         stat = path.stat()
@@ -364,6 +367,18 @@ def videos(event_id):
                             'path': str(index), 'size': stat.st_size,
                             'revision': f'{stat.st_size}-{stat.st_mtime_ns}'})
     return jsonify(descriptors)
+
+
+def event_videos(event):
+    if event.get('encrypted'):
+        return []
+    paths = []
+    for path in event['_videos']:
+        try:
+            paths.append(inside(path, RETAINED if event['kept'] else SOURCES))
+        except (OSError, ValueError):
+            continue
+    return paths
 
 
 def recording_file(event_id, index):

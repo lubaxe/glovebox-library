@@ -1,5 +1,6 @@
 """Persistent, source-versioned caches for playback derivatives."""
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -143,10 +144,56 @@ def generate_sprite(path, directory, key):
 
 
 class ScrubCache:
-    def __init__(self):
+    def __init__(self, warmers=2):
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='scrub')
         self.lock = threading.Lock()
         self.jobs = {}
+        # Sprites made ahead of use, so scrubbing rarely waits. The pool above
+        # stays free for whatever is being scrubbed right now.
+        self.backlog = OrderedDict()
+        self.wake = threading.Condition(self.lock)
+        for number in range(warmers):
+            threading.Thread(target=self.warm_loop, daemon=True, name=f'scrub-warm-{number}').start()
+
+    def warm(self, paths, directory, first=False):
+        """Queue sprites to make in the background; first puts these ahead in order."""
+        with self.lock:
+            items = [(str(directory), str(path)) for path in paths]
+            for item in reversed(items) if first else items:
+                if item in self.backlog:
+                    if first:
+                        self.backlog.move_to_end(item, last=False)
+                elif first:
+                    self.backlog[item] = None
+                    self.backlog.move_to_end(item, last=False)
+                else:
+                    self.backlog[item] = None
+            self.wake.notify_all()
+
+    def warm_loop(self):
+        while True:
+            with self.lock:
+                while not self.backlog:
+                    self.wake.wait()
+                (directory, path), _ = self.backlog.popitem(last=False)
+                directory, path = Path(directory), Path(path)
+                try:
+                    key = source_key(path)
+                except OSError:
+                    continue
+                job_key = str(directory / key)
+                job = self.jobs.get(job_key)
+                previous = read_json(directory / (key + '.json'))
+                if (job and not job.done()) or (isinstance(previous, dict)
+                                                and previous.get('state') in {'ready', 'unavailable'}):
+                    continue
+                future = Future()
+                future.set_running_or_notify_cancel()
+                self.jobs[job_key] = future
+            try:
+                future.set_result(self.generate(path, directory, key))
+            except Exception:  # never lose a warmer thread
+                future.set_result(False)
 
     def ready(self, directory, key):
         metadata = read_json(directory / (key + '.json'))

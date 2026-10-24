@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import io
 import subprocess
 import threading
+import time
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
@@ -28,6 +29,9 @@ class RetentionTests(unittest.TestCase):
                                       RETAINED=root / 'retained', DATA=root / 'data', SETTLE=120, RECORDING_SERVER='')
         self.settings.start()
         self.addCleanup(self.settings.stop)
+        scrub = patch.object(module, 'scrub_cache', playback.ScrubCache(warmers=0))
+        scrub.start()
+        self.addCleanup(scrub.stop)
         module.cache.update(at=0, events={})
         self.client = module.app.test_client()
 
@@ -411,6 +415,39 @@ class RetentionTests(unittest.TestCase):
             self.assertEqual(restarted.status(path, directory, retry=True)['state'], 'queued')
             next(iter(restarted.jobs.values())).result(timeout=5)
             self.assertEqual(generate.call_count, 2)
+
+    def test_scrub_warmer_orders_event_first_and_skips_finished_sprites(self):
+        directory = module.DATA / 'scrub'
+        paths = []
+        for name in ['a', 'b', 'c', 'd']:
+            path = module.SOURCES / f'{name}.mp4'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            paths.append(path)
+        playback.atomic_json(directory / (playback.source_key(paths[3]) + '.json'), {'state': 'unavailable'})
+        cache = playback.ScrubCache(warmers=0)
+        self.addCleanup(cache.pool.shutdown)
+        cache.warm(paths[:2], directory)
+        cache.warm([paths[2], paths[1]], directory, first=True)
+        cache.warm(paths, directory)
+        self.assertEqual([Path(path).name for _, path in cache.backlog], ['c.mp4', 'b.mp4', 'a.mp4', 'd.mp4'])
+        made, started, release = [], threading.Event(), threading.Event()
+        def generate(path, directory, key):
+            made.append(path.name)
+            if path.name == 'b.mp4':
+                started.set()
+                release.wait(5)
+            return True
+        with patch.object(cache, 'generate', side_effect=generate):
+            threading.Thread(target=cache.warm_loop, daemon=True).start()
+            self.assertTrue(started.wait(5))
+            self.assertEqual(cache.status(paths[1], directory)['state'], 'loading')
+            release.set()
+            for _ in range(100):
+                if not cache.backlog and all(job.done() for job in cache.jobs.values()):
+                    break
+                time.sleep(.02)
+        self.assertEqual(made, ['c.mp4', 'b.mp4', 'a.mp4'])
 
     def test_scrub_job_queue_is_bounded(self):
         path, _ = self.playback_video()
