@@ -1,48 +1,179 @@
-/* Archive additions to Glovebox's unchanged device stylesheet. */
-.import-status{padding:12px 34px;color:var(--warn);border-bottom:1px solid var(--line)}
-.import-status:empty{display:none}
-.archive-filters{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 22px}
-.archive-filters input{flex:1;min-width:180px}
-.archive-filters select{max-width:240px}
-.retention-panel{margin-top:22px}
-.retention-panel h3{margin:0 0 8px}
-.retention-panel textarea{min-height:90px;font-family:inherit}
-.retention-panel .actions{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
-.retention-panel label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
-.retention-panel .keep-status{color:var(--ok)}
-.archive-path{overflow-wrap:anywhere;font-family:var(--mono);font-size:11px}
-.card-sub{overflow-wrap:anywhere;display:block}
-.thumb .badge.kept{background:var(--ok);color:var(--bg)}
-.archive-pager{display:flex;gap:12px;align-items:center;justify-content:center;margin-top:24px}
-.archive-summary{margin:0 0 20px}
-.source-row{display:flex;justify-content:space-between;gap:16px;padding:14px 0;border-bottom:1px solid var(--line)}
-.source-row:last-child{border-bottom:0}
-@media(max-width:860px){.import-status{padding:12px 18px}.archive-filters select{max-width:100%}}
-.archive-card{position:relative}.card-link{display:block;text-decoration:none;color:inherit}
-.preview-image{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;animation:preview-in .25s ease-out}
-.preview-state{position:absolute;inset:0;display:grid;place-content:center;gap:10px;color:var(--muted);font-size:12px;text-align:center;z-index:1}
-.preview-pending{background:linear-gradient(110deg,var(--surface-2) 20%,var(--surface-3) 40%,var(--surface-2) 60%);background-size:220% 100%;animation:preview-shimmer 1.7s infinite}
-.preview-pending .preview-state:before,.stream-loading .camera-loading:before{content:'';width:19px;height:19px;border:2px solid #ffffff35;border-top-color:var(--accent);border-radius:50%;display:block;margin:auto;animation:preview-spin .9s linear infinite}
-.preview-retry{position:absolute;top:45%;left:50%;transform:translate(-50%,12px);z-index:2;font-size:11px;min-height:30px;padding:4px 10px}
-.camera-loading{display:none;position:absolute;inset:0;align-content:center;justify-content:center;text-align:center;font-size:13px;gap:12px;background:#10151cd9;color:#dce5f4}
-.stream-loading .camera-loading,.stream-error .camera-loading{display:grid}
-.camera-choice.loading canvas{opacity:.2}.camera-choice.loading:after{content:'Loading…';position:absolute;inset:25% 0 auto;text-align:center;font-size:11px;color:#dce5f4}
-.viewer-details .retention-panel{background:#1d2633;color:#fff;padding:16px}
-.viewer-details .retention-panel input,.viewer-details .retention-panel textarea{background:#10151c;color:#fff;border-color:#465267}
-.viewer-details .fields{grid-template-columns:1fr}
-.viewer-open > .import-status{display:none}
-@keyframes preview-spin{to{transform:rotate(360deg)}}@keyframes preview-shimmer{to{background-position:-220% 0}}@keyframes preview-in{from{opacity:0}to{opacity:1}}
-@media(prefers-reduced-motion:reduce){.preview-pending,.preview-image,.preview-state:before,.camera-loading:before{animation:none!important}}
-.cinema-viewer .cam.missing::after{content:'No camera file in this backup';color:#aab7c9;background:#111722;text-align:center;font-size:12px;padding:18px}
-.cinema-viewer .cam.missing .label{display:block!important;z-index:1}
-.recording-loading{display:grid;place-content:center;justify-items:center;gap:18px;color:#dce5f4}
-.recording-spinner{width:28px;height:28px;border:3px solid #ffffff30;border-top-color:#9abaff;border-radius:50%;animation:preview-spin .9s linear infinite}
-/* The next minute buffers in a spare video stacked under the one showing. */
-.cam video.spare{position:absolute;inset:0;opacity:0;pointer-events:none}
-.viewer-rail>.camera-choice:first-child{margin-inline-start:auto}
-.viewer-rail>.camera-choice:last-child{margin-inline-end:auto}
-.cam .scrub-frame{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;pointer-events:none}
-.cam .scrub-frame[hidden]{display:none}
-.scrub-status{position:absolute;left:50%;bottom:88px;transform:translateX(-50%);padding:5px 10px;border-radius:6px;background:#131820dd;color:#fff;font-size:12px;z-index:5;max-width:calc(100% - 24px);text-align:center;pointer-events:none}
-.scrub-status:empty{display:none}
-@media(max-width:860px){.scrub-status{bottom:124px;font-size:11px}}
+/* Glovebox Archive additions on top of the unified Glovebox stylesheet. */
+
+.import-status {
+  padding: 10px 32px;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 22%, var(--line));
+  font-size: 13px;
+  font-weight: 550;
+}
+.import-status:empty { display: none; }
+
+/* Filter & Search Bar */
+.archive-toolbar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; margin: 0 0 18px;
+  border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.search-field {
+  position: relative; flex: 1; min-width: 200px;
+  display: flex; align-items: center;
+}
+.search-field svg {
+  position: absolute; left: 12px; width: 16px; height: 16px;
+  color: var(--faint); pointer-events: none;
+}
+.search-field input {
+  width: 100%; padding-left: 36px; padding-right: 12px;
+}
+.archive-toolbar select { min-width: 150px; max-width: 220px; }
+.archive-toolbar .refresh-btn svg.spinning { animation: preview-spin .8s linear infinite; }
+
+.archive-summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin: 0 0 16px; font-size: 12.5px; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Preview loading & shimmer states on media cards */
+.preview-image {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; display: block;
+  transition: transform .35s ease;
+  animation: preview-in .24s ease-out;
+}
+.card:hover .preview-image { transform: scale(1.03); }
+
+.preview-state {
+  position: absolute; inset: 0; z-index: 1;
+  display: grid; place-content: center; gap: 8px;
+  color: var(--muted); font-size: 11.5px; text-align: center;
+}
+.preview-pending {
+  background: linear-gradient(110deg, var(--surface-2) 20%, var(--surface-3) 40%, var(--surface-2) 60%);
+  background-size: 220% 100%;
+  animation: preview-shimmer 1.6s infinite;
+}
+.preview-pending .preview-state::before,
+.stream-loading .camera-loading::before {
+  content: ""; width: 18px; height: 18px;
+  border: 2px solid rgba(255, 255, 255, .22);
+  border-top-color: var(--accent);
+  border-radius: 50%; display: block; margin: auto;
+  animation: preview-spin .85s linear infinite;
+}
+.preview-retry {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, 10px);
+  z-index: 3; font-size: 11px; min-height: 30px; padding: 4px 10px;
+}
+
+/* Sources breakdown */
+.sources-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
+  gap: 14px; margin: 18px 0 22px;
+}
+.source-card {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 18px 20px; border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.source-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.source-card-head strong { font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+.source-card-meta { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.source-bar {
+  height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden;
+}
+.source-bar > span {
+  display: block; height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, var(--action) 0%, var(--accent) 100%);
+}
+
+/* Pagination */
+.archive-pager {
+  display: flex; gap: 12px; align-items: center; justify-content: center;
+  margin-top: 26px; font-variant-numeric: tabular-nums;
+}
+
+/* Retention & organization panel */
+.retention-panel { margin-top: 18px; }
+.retention-panel h3 { margin: 0 0 8px; }
+.retention-panel textarea { min-height: 84px; font-family: inherit; }
+.retention-panel .actions { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+.retention-panel label {
+  display: flex; flex-direction: column; gap: 6px;
+  font-size: 12px; font-weight: 600; color: var(--muted);
+}
+.retention-panel .keep-status { color: var(--ok); font-weight: 600; font-size: 12.5px; }
+.archive-path { overflow-wrap: anywhere; font-family: var(--mono); font-size: 11px; margin-top: 10px; }
+
+.viewer-details .retention-panel {
+  margin-top: 16px; padding: 16px; border-radius: 12px;
+  background: rgba(255, 255, 255, .04); border: 1px solid rgba(255, 255, 255, .10);
+  box-shadow: none; color: #f3f6fb;
+}
+.viewer-details .retention-panel input,
+.viewer-details .retention-panel textarea {
+  background: rgba(10, 12, 16, .75); color: #f3f6fb;
+  border-color: rgba(255, 255, 255, .16);
+}
+.viewer-details .retention-panel .fields { grid-template-columns: 1fr; }
+
+/* Player loading, scrub sprite canvas & status pill */
+.recording-loading {
+  display: grid; place-content: center; justify-items: center; gap: 16px;
+  color: #cbd5e1; font-size: 13.5px; font-weight: 550;
+}
+.recording-spinner {
+  width: 30px; height: 30px;
+  border: 3px solid rgba(255, 255, 255, .18);
+  border-top-color: #60a5fa;
+  border-radius: 50%;
+  animation: preview-spin .85s linear infinite;
+}
+
+.camera-loading {
+  display: none; position: absolute; inset: 0; z-index: 3;
+  align-content: center; justify-content: center; text-align: center;
+  font-size: 12.5px; gap: 10px;
+  background: rgba(10, 12, 16, .78); color: #dce5f4;
+  backdrop-filter: blur(4px);
+}
+.stream-loading .camera-loading,
+.stream-error .camera-loading { display: grid; }
+.camera-choice.loading canvas { opacity: .22; }
+.camera-choice.loading::after {
+  content: "Loading…"; position: absolute; inset: 26% 0 auto;
+  text-align: center; font-size: 10.5px; color: #dce5f4;
+}
+
+.cam .scrub-frame {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: contain; background: #040609; pointer-events: none; z-index: 2;
+}
+.cam .scrub-frame[hidden] { display: none; }
+
+.scrub-status {
+  position: absolute; left: 50%; bottom: 184px; transform: translateX(-50%);
+  padding: 5px 12px; border-radius: 999px;
+  background: rgba(12, 16, 24, .88); backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, .14);
+  color: #e2e8f0; font-size: 11.5px; font-weight: 600;
+  z-index: 9; max-width: calc(100% - 24px); text-align: center;
+  pointer-events: none;
+}
+.scrub-status:empty { display: none; }
+
+@keyframes preview-spin { to { transform: rotate(360deg); } }
+@keyframes preview-shimmer { to { background-position: -220% 0; } }
+@keyframes preview-in { from { opacity: 0; } to { opacity: 1; } }
+
+@media (max-width: 860px) {
+  .import-status { padding: 10px 16px; }
+  .archive-toolbar { padding: 10px; gap: 8px; }
+  .archive-toolbar select { max-width: none; flex: 1; }
+  .scrub-status { bottom: 168px; font-size: 11px; }
+}

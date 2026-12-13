@@ -14,7 +14,7 @@ test('Speed units use metres per second with MPH and km/h conversion',()=>{asser
 
 function playbackHarness() {
  const scrub = {value: 0};
- const sandbox = vm.createContext({window: {}, AbortController, setTimeout, clearTimeout, document: {addEventListener() {}, querySelector: () => scrub}});
+ const sandbox = vm.createContext({window: {}, AbortController, setTimeout, clearTimeout, performance, document: {hidden: false, addEventListener() {}, querySelector: () => scrub}});
  vm.runInContext(readFileSync(new URL('./scrub.js', import.meta.url), 'utf8'), sandbox);
  vm.runInContext(readFileSync(new URL('./glovebox-player.js', import.meta.url), 'utf8'), sandbox);
  const player = vm.runInContext('player', sandbox);
@@ -238,4 +238,33 @@ test('Cancelling a pending seek detaches every metadata listener', () => {
  player.seek(75); player.cancelSeek();
  assert.ok(videos.every(video => video.listeners.size === 0));
  assert.equal(player.seekTarget, null);
+});
+
+test('Multi-camera drift uses smooth proportional playbackRate without hard seeking small drift', () => {
+ const {player, videos} = playbackHarness();
+ for (const video of videos) { video.readyState = 4; video.paused = false; video.playbackRate = 1; }
+ videos[0].currentTime = 10.0;
+ videos[1].currentTime = 10.08; // slightly ahead (+0.08s) -> gentle slow down, no seek
+ videos[2].currentTime = 9.90;  // slightly behind (-0.10s) -> gentle speed up, no seek
+ videos[3].currentTime = 10.01; // within deadband -> exact 1.0x
+ videos[4].currentTime = 11.5;  // > 1.2s drift -> hard seek to master
+ player.onTime(videos[0]);
+ assert.equal(videos[1].currentTime, 10.08);
+ assert.ok(videos[1].playbackRate < 1 && videos[1].playbackRate >= 0.96);
+ assert.equal(videos[2].currentTime, 9.90);
+ assert.ok(videos[2].playbackRate > 1 && videos[2].playbackRate <= 1.04);
+ assert.equal(videos[3].playbackRate, 1);
+ assert.equal(videos[4].currentTime, 10.0);
+ assert.equal(videos[4].playbackRate, 1);
+});
+
+test('Thumbnail rail skips canvas redraws while cinema chrome is auto-hidden', () => {
+ const {player} = playbackHarness();
+ let draws = 0;
+ player.drawThumbnail = () => { draws++; };
+ player.chromeHidden = true;
+ player.drawThumbnails(false);
+ assert.equal(draws, 0);
+ player.drawThumbnails(true);
+ assert.equal(draws, player.cams.length);
 });
