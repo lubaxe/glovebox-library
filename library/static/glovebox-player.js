@@ -537,6 +537,8 @@ const player = {
 
   pause(warm = true) {
     this.playing = false;
+    this.pendingPlay = false;
+    clearTimeout(this.seekPlayTimer);
     this.setPlayIcon('play');
     this.wakeChrome();
     for (const v of Object.values(this.videos)) v.pause();
@@ -545,6 +547,8 @@ const player = {
 
   stop() {
     clearTimeout(this.chromeTimer);
+    clearTimeout(this.seekPlayTimer);
+    this.pendingPlay = false;
     this.detachScrubRelease();
     this.pointerScrubbing = false;
     if (this.scrubRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.scrubRaf);
@@ -577,14 +581,14 @@ const player = {
   onTime(v) {
     if (v !== this.master || this.seekTarget !== null || this.scrubbing) return;
     for (const other of this.active()) {
-      if (other === v || other.readyState < 2) continue;
+      if (other === v || other.readyState < 2 || other.seeking) continue;
       const drift = other.currentTime - v.currentTime;
       const abs = Math.abs(drift);
-      if (v.paused || abs > 1.2) {
+      if (v.paused || abs > 0.8) {
         if (abs > 0.1) other.currentTime = v.currentTime;
         if (other.playbackRate !== this.speed) other.playbackRate = this.speed;
-      } else if (abs > 0.075 || (other.playbackRate !== this.speed && abs > 0.03)) {
-        const raw = Math.max(-0.04, Math.min(0.04, -drift * 0.25));
+      } else if (abs > 0.06 || (other.playbackRate !== this.speed && abs > 0.025)) {
+        const raw = Math.max(-0.08, Math.min(0.08, -drift * 0.4));
         const step = Math.round(raw / 0.02) * 0.02 || (drift > 0 ? -0.02 : 0.02);
         const target = Number((this.speed * (1 + step)).toFixed(3));
         if (Math.abs(other.playbackRate - target) > 0.005) other.playbackRate = target;
@@ -592,7 +596,7 @@ const player = {
         other.playbackRate = this.speed;
       }
     }
-    const lead = this.selectedCamera === 'grid' ? 8 : 20;
+    const lead = Math.min(45, Math.max(15, 12 * this.speed));
     if (v.duration - v.currentTime < lead) this.prepareNext();
     const pos = this.offsets[this.i] + v.currentTime;
     if (!this.scrubbing) {
@@ -614,13 +618,10 @@ const player = {
     this.prepared = k;
     const clip = this.clips[k];
     const needed = new Set(this.neededCameras(clip));
-    // In 6-camera grid mode, avoid allocating 6 extra VideoToolbox/hardware
-    // decode sessions (12 total) while 6 cameras are actively playing.
-    const sparePreload = this.selectedCamera === 'grid' ? 'metadata' : 'auto';
     for (const cam of this.cams) {
       const v = this.spares[cam], file = clip.cameras[cam];
       if (needed.has(cam) && file) {
-        v.preload = sparePreload;
+        v.preload = 'auto';
         v.src = mediaURL(file);
       } else {
         unload(v);
@@ -673,7 +674,8 @@ const player = {
 
   beginScrub() {
     if (this.scrubbing) return;
-    this.resumeAfterScrub = this.playing;
+    this.resumeAfterScrub = this.playing || this.pendingPlay;
+    this.pendingPlay = false;
     this.scrubPosition = this.position();
     this.cancelSeek();
     this.scrubbing = true;
@@ -710,15 +712,31 @@ const player = {
     this.scrubbing = false;
     this.view?.classList?.remove('is-scrubbing');
     this.scrubPosition = null;
-    this.seek(Number($('#scrub').value));
-    if (!this.previewTargets?.size) this.clearScrubPreview();
-    else this.setScrubStatus('Loading full-quality frame...');
     const resume = this.resumeAfterScrub;
     this.resumeAfterScrub = false;
-    if (resume) this.play();
+    this.pendingPlay = resume;
+    this.seek(Number($('#scrub').value));
+    if (!this.previewTargets?.size) {
+      this.clearScrubPreview();
+      if (this.pendingPlay) {
+        this.pendingPlay = false;
+        this.play();
+      }
+    } else {
+      this.setScrubStatus('Loading full-quality frame...');
+      if (this.pendingPlay) {
+        clearTimeout(this.seekPlayTimer);
+        this.seekPlayTimer = setTimeout(() => {
+          if (!this.pendingPlay || this.scrubbing) return;
+          this.pendingPlay = false;
+          this.play();
+        }, 700);
+      }
+    }
   },
 
   cancelSeek() {
+    clearTimeout(this.seekPlayTimer);
     for (const [video, listener] of this.seekListeners) video.removeEventListener('loadedmetadata', listener);
     this.seekListeners = [];
     this.seekTarget = null;
@@ -745,7 +763,14 @@ const player = {
       this.seekTarget = null;
       this.updateClock(video.currentTime);
     }
-    if (!this.previewTargets.size && !this.scrubbing) this.setScrubStatus('');
+    if (!this.previewTargets.size && !this.scrubbing) {
+      this.setScrubStatus('');
+      if (this.pendingPlay) {
+        clearTimeout(this.seekPlayTimer);
+        this.pendingPlay = false;
+        this.play();
+      }
+    }
   },
 
   scrubPlaceholder(canvas, message) {
