@@ -1,0 +1,15 @@
+# Read dashcam footage directly from an SMB/CIFS share instead of a local path:
+#   docker compose -f compose.yaml -f compose.smb.yaml up -d
+# Requires cifs-utils on the Docker host. Set SMB_HOST, SMB_SHARE, SMB_USER,
+# and SMB_PASS in .env (FOOTAGE_PATH is overridden by the SMB mount).
+services:
+  library:
+    volumes:
+      - smb-footage:/sources/local:ro
+volumes:
+  smb-footage:
+    driver: local
+    driver_opts:
+      type: cifs
+      o: username=${SMB_USER:?Set SMB_USER in .env},password=${SMB_PASS:?Set SMB_PASS in .env},vers=3.0,ro,uid=${PUID:-1000},gid=${PGID:-1000}
+      device: "//${SMB_HOST:?Set SMB_HOST in .env}/${SMB_SHARE:?Set SMB_SHARE in .env}"

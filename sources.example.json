@@ -1,17 +1,22 @@
 [
   {
-    "name": "cloud",
+    "name": "s3-backup",
     "type": "rclone",
-    "source": "myremote:TeslaCam"
+    "source": "s3:my-glovebox-bucket/footage"
+  },
+  {
+    "name": "nas-smb",
+    "type": "rclone",
+    "source": "nas:dashcam"
   },
   {
     "name": "ssh-nas",
     "type": "rsync",
-    "source": "teslapi@nas.example:/srv/TeslaCam/"
+    "source": "glovebox@nas.example:/srv/dashcam/"
   },
   {
     "name": "rsync-daemon",
     "type": "rsync",
-    "source": "rsync://nas.example/teslacam/"
+    "source": "rsync://nas.example/dashcam/"
   }
 ]

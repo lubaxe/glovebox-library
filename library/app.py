@@ -1,4 +1,4 @@
-"""Local organization and durable original-file retention for TeslaCam archives."""
+"""Local organization, HLS playback, clip export, and durable retention for Glovebox dashcam libraries."""
 import hashlib
 from datetime import datetime, timedelta
 from contextlib import contextmanager
@@ -784,7 +784,7 @@ def source():
                 if path.is_file():
                     archive.write(path, path.relative_to(root).as_posix())
     output.seek(0)
-    return send_file(output, as_attachment=True, download_name='glovebox-archive-source.zip')
+    return send_file(output, as_attachment=True, download_name='glovebox-library-source.zip')
 
 
 @app.post('/api/events/<event_id>')

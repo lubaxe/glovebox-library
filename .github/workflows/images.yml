@@ -26,6 +26,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
       - run: pip install -r library/requirements.txt
       - run: python -m unittest test_app -v
         working-directory: library
@@ -33,6 +36,8 @@ jobs:
         working-directory: importer
       - run: node --test static/player.test.mjs static/scrub.test.mjs
         working-directory: library
+      - run: go test ./...
+        working-directory: library/recording
 
   image:
     needs: test
@@ -40,9 +45,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - name: glovebox-archive
+          - name: glovebox-library
             context: library
-          - name: glovebox-archive-importer
+          - name: glovebox-library-importer
             context: importer
     steps:
       - uses: actions/checkout@v4

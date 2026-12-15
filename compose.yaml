@@ -1,10 +1,11 @@
-# Glovebox Archive: browse, play and keep the TeslaCam footage your Glovebox
-# backs up. Settings come from .env (copy .env.example); see README.md.
-name: glovebox-archive
+# Glovebox Library: self-hosted viewer, timeline scrubber, telemetry HUD, and
+# clip exporter for dashcam footage backed up by Glovebox.
+# Settings come from .env (copy .env.example); see README.md.
+name: glovebox-library
 
 services:
-  archive:
-    image: ghcr.io/lubaxe/glovebox-archive:${VERSION:-latest}
+  library:
+    image: ghcr.io/lubaxe/glovebox-library:${VERSION:-latest}
     restart: unless-stopped
     ports:
       - "${PORT:-5500}:8000"
@@ -13,14 +14,15 @@ services:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
       DRIVE_GAP_SECONDS: ${DRIVE_GAP_SECONDS:-300}
+      HLS_CACHE_MAX_BYTES: ${HLS_CACHE_MAX_BYTES:-2147483648}
     volumes:
       # The folder holding RecentClips / SavedClips / SentryClips. Read-only:
-      # the archive never changes or deletes your footage.
-      - ${TESLACAM_PATH:?Set TESLACAM_PATH in .env to your TeslaCam folder}:/sources/local:ro
+      # Glovebox Library never modifies or deletes your source footage.
+      - ${FOOTAGE_PATH:-${TESLACAM_PATH:?Set FOOTAGE_PATH in .env to your footage folder}}:/sources/local:ro
       - ${IMPORT_PATH:-./imports}:/sources/imports:ro
-      # Kept originals: copies that outlive your normal cleanup.
+      # Kept originals: durable copies that outlive normal retention cleanup.
       - ${KEEP_PATH:-./keep}:/retained
-      # Notes, tags and preview images.
+      # Notes, tags, scrub sprites, telemetry cache, and HLS segment cache.
       - ${DATA_PATH:-./data}:/data
     healthcheck:
       test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
@@ -33,12 +35,12 @@ services:
         max-size: 10m
         max-file: "3"
 
-  # Optional: copy footage from other places (SMB, SFTP, cloud, rsync) into
-  # IMPORT_PATH. Enable with `docker compose --profile remote up -d` after
-  # creating sources.json; see README.md.
+  # Optional: pull footage from remote storage (SMB, SFTP, S3/B2/R2, Google Drive,
+  # OneDrive, Dropbox, rsync) into IMPORT_PATH. Enable with:
+  #   docker compose --profile remote up -d
   importer:
     profiles: [remote]
-    image: ghcr.io/lubaxe/glovebox-archive-importer:${VERSION:-latest}
+    image: ghcr.io/lubaxe/glovebox-library-importer:${VERSION:-latest}
     restart: unless-stopped
     environment:
       TZ: ${TZ:-UTC}

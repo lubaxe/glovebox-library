@@ -136,12 +136,12 @@ function buildOverviewHeader() {
     el('div', { class: 'hero-left' },
       el('span', { class: 'hero-orb' }, icon('film')),
       el('div', {},
-        el('h2', { class: 'hero-title' }, records.length ? `${records.length} recordings archived` : 'Archive ready'),
+        el('h2', { class: 'hero-title' }, records.length ? `${records.length} recordings in library` : 'Library ready'),
         el('p', { class: 'hero-sub' }, records.length
           ? `${gb(totalBytes)} across ${sourceCount || 1} ${sourceCount === 1 ? 'source' : 'sources'} · Read-only footage protection`
-          : 'Waiting for TeslaCam footage from your local mount or remote importer.'))),
+          : 'Waiting for dashcam footage from your local mount or remote importer.'))),
     el('div', { class: 'hero-actions' },
-      el('button', { type: 'button', class: 'btn-primary', onclick: refresh }, icon('refresh'), 'Refresh archive')));
+      el('button', { type: 'button', class: 'btn-primary', onclick: refresh }, icon('refresh'), 'Refresh library')));
 
   const kpi = (href, tone, ic, label, value, sub) => el('a', { class: `stat ${tone}`, href },
     el('div', { class: 'stat-head' }, el('span', { class: 'stat-icon' }, icon(ic)), label),
@@ -402,8 +402,8 @@ function showSources() {
   });
 
   page('sources', 'Sources',
-    el('p', { class: 'muted' }, 'Local TeslaCam mounts and imported remote destinations discovered by the archive.'),
-    cards.length ? el('section', { class: 'sources-grid' }, cards) : empty('No sources discovered yet', 'Configure TESLACAM_PATH or the optional remote importer in your Compose stack.'),
+    el('p', { class: 'muted' }, 'Local footage mounts and imported remote destinations discovered by Glovebox Library.'),
+    cards.length ? el('section', { class: 'sources-grid' }, cards) : empty('No sources discovered yet', 'Configure FOOTAGE_PATH or the optional remote importer in your Compose stack.'),
     el('section', { class: 'panel' },
       el('h3', { style: 'margin:0 0 6px' }, 'Configuration'),
       el('p', { class: 'muted', style: 'margin:0' }, 'SMB/NFS mounts and rsync/rclone imports are configured in your Docker Compose project. All source volumes are mounted read-only.')));

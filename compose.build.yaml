@@ -1,7 +1,7 @@
-# Build the images from this checkout instead of pulling them:
+# Build the images from this checkout instead of pulling from GHCR:
 #   docker compose -f compose.yaml -f compose.build.yaml up -d --build
 services:
-  archive:
+  library:
     build: ./library
   importer:
     build: ./importer

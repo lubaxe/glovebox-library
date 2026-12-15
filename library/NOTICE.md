@@ -34,6 +34,12 @@ every view and camera thumbnails redraw on each video frame; open-ended media
 range requests are answered in 8 MiB parts; and the telemetry overlay is
 restyled as a card after the Tesla app's dashcam overlay.
 
+Further modifications (2026-12) add lossless on-demand HLS (fMP4) virtual
+stitching (`hls_cache.py`), bundled `hls.js` (`static/hls.min.js`, Apache-2.0,
+Copyright (c) video-dev) for cross-browser MSE playback, In/Out clip export
+with a non-obstructive bottom telemetry bar (`Pillow`, HPND/MIT-CMU), and
+reusable MP4 fast-start layout caching in `recording/main.go`.
+
 Corresponding application source and license are available from `/source.zip`
 in the running app. Imported cloud credentials and application data are not
 included in the source download.

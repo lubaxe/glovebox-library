@@ -1,125 +1,228 @@
-# Glovebox Archive
+# Glovebox Library
 
-Browse, play and keep the TeslaCam footage that [Glovebox](https://github.com/lubaxe/glovebox) backs up to your NAS. It runs as one Docker container next to your footage, with no cloud and no account.
+**Self-hosted dashcam viewer, timeline scrubber, telemetry HUD, and clip exporter** for footage backed up by [Glovebox](https://github.com/lubaxe/glovebox). Runs as a single Docker container next to your footage — no cloud, no account, and your source recordings stay strictly read-only.
 
-- **Drives, not minutes.** The car records driving one minute at a time. The archive joins them into drives, including the minutes a Saved clip moved out of RecentClips, and plays each one straight through, all six cameras in sync.
-- **All six cameras.** Watch one camera full screen or all six in a grid, with live thumbnails of every camera.
-- **Recorded telemetry.** Speed (MPH or km/h), gear, steering, pedals, turn signals and Self Driving / Autosteer, read from the video (firmware 2025.44.25+, HW3+).
-- **Keep what matters.** Copy a drive or Sentry event to a separate folder that your normal cleanup never touches, with notes and tags.
-- **Read-only.** Your TeslaCam folder is mounted read-only. Nothing in it is changed or deleted.
+## Features
 
-## Install
+- **Continuous drive playback (HLS virtual stitching):** Automatically joins one-minute recordings into complete drives (including minutes moved into `SavedClips`) and streams them seamlessly as a single continuous timeline via lossless on-demand HLS (fMP4) — native on Safari (macOS/iOS) and powered by bundled `hls.js` on Chrome, Edge, and Firefox, with zero disk duplication.
+- **All 6 cameras in sync:** Watch any angle full-screen or all 6 cameras in a 3×2 grid with a docked timeline that never covers the video.
+- **Instant timeline scrubbing:** Hover or drag across an entire drive using pre-generated half-second sprite sheets, with live clock and telemetry updates.
+- **Recorded vehicle telemetry:** Displays speed (`MPH` or `km/h`), gear, rotating steering wheel angle, accelerator & brake pedals, turn signals, and driving assistance state (`Self Driving`, `Autosteer`, `Traffic-Aware Cruise`) read directly from the MP4 SEI metadata (firmware `2025.44.25+`, HW3/HW4).
+- **Clip export with telemetry bar:** Mark **In / Out** points (up to 10 minutes, even across minute boundaries) and download either a single-camera MP4 or a 1920×808 6-camera 3×2 grid MP4 — with an optional **non-obstructive bottom telemetry bar** rendering live timestamp, speed, FSD status, steering wheel, gas, and brake cleanly underneath the cameras.
+- **Keep & organize:** Add tags and notes to any recording, or copy important drives and Sentry events into a durable `KEEP_PATH` bundle with SHA-256 checksums that outlives normal retention pruning.
+- **Read-only by design:** Your source footage folder is mounted `:ro`. Glovebox Library never modifies or deletes your originals.
 
-You need Docker with Compose, and the folder your Glovebox uploads to (the one holding `RecentClips`, `SavedClips` and `SentryClips`).
+---
+
+## Quick Start (Docker Compose)
+
+Requirements: Docker with Compose, and a folder containing your backed-up dashcam footage (`RecentClips`, `SavedClips`, `SentryClips`).
 
 ```bash
-mkdir glovebox-archive && cd glovebox-archive
+mkdir glovebox-library && cd glovebox-library
 curl -fsSLO https://raw.githubusercontent.com/lubaxe/glovebox-archive/main/compose.yaml
 curl -fsSL -o .env https://raw.githubusercontent.com/lubaxe/glovebox-archive/main/.env.example
 ```
 
-Edit `.env` and set `TESLACAM_PATH` to that folder. Then:
+Edit `.env` and set `FOOTAGE_PATH` to your footage directory, then start:
 
 ```bash
 docker compose up -d
 ```
 
-Open **http://&lt;your server&gt;:5500**.
+Open **`http://<your-server>:5500`** in any browser (Safari, Chrome, Edge, or Firefox).
 
-The app runs as `PUID:PGID` (default `1000:1000`), which must be able to read your footage. On **Unraid** set `PUID=99` and `PGID=100`, and put the files somewhere persistent, for example `/mnt/user/appdata/glovebox-archive`, with `TESLACAM_PATH=/mnt/user/TeslaCam` and `KEEP_PATH=/mnt/user/TeslaCamKeep`.
-
-To update:
+### Updating
 
 ```bash
 docker compose pull && docker compose up -d
 ```
 
-Set `VERSION` in `.env` (for example `VERSION=1.0.0`) to stay on a release instead of following `latest`. Images are published for amd64 and arm64.
+Multi-arch images (`linux/amd64` and `linux/arm64`) are published to GHCR (`ghcr.io/lubaxe/glovebox-library`). Set `VERSION=1.0.0` in `.env` to pin a release instead of tracking `latest`.
 
-> **There is no login.** Run it on your home network only. To reach it from outside, use a VPN or a reverse proxy with authentication. Never forward the port to the internet. Your footage includes GPS locations.
+> **Security note:** Glovebox Library has no built-in login. Run it on your local network only, and use a VPN (e.g., Tailscale/WireGuard) or an authenticating reverse proxy if you need remote access. Never expose port `5500` directly to the internet — recordings include GPS coordinates.
 
-## Settings
+---
 
-All settings live in `.env`; see [`.env.example`](.env.example).
+## Storage Setup Guides
 
-| Setting | Default | |
-|---|---|---|
-| `TESLACAM_PATH` | (required) | Your TeslaCam folder, mounted read-only |
-| `PORT` | `5500` | Web port |
-| `KEEP_PATH` | `./keep` | Kept original footage |
-| `DATA_PATH` | `./data` | Notes, tags and preview images |
-| `IMPORT_PATH` | `./imports` | Footage copied by the optional importer |
-| `PUID` / `PGID` | `1000` | The user the app runs as |
-| `TZ` | `UTC` | Time zone for logs |
-| `DRIVE_GAP_SECONDS` | `300` | A break this long between minutes starts a new drive |
-| `VERSION` | `latest` | Image version |
+Glovebox Library can read footage from local folders, direct network mounts (NFS / SMB), or pull from remote/cloud storage using the optional `importer` service.
 
-## Keep and organize
+### 1. Local Folder (Unraid, Synology, TrueNAS, Linux)
 
-Drag the playback timeline to scrub through an entire recording, including across minute boundaries. While dragging, the viewer draws cached low-resolution frames at half-second intervals instead of repeatedly seeking six full-resolution videos. The clock and recorded telemetry follow the selected position. On release, all available cameras seek to the precise position in the original footage; playback resumes only if it was already playing. The timeline also supports keyboard seeking.
+Set `FOOTAGE_PATH`, `PUID`, and `PGID` in `.env` so the container user has read permission on your footage:
 
-The app prepares scrub previews and telemetry in the background. A recording's first use may show a preparation message; subsequent visits reuse the on-disk cache in `DATA_PATH`. Previews are warmed for the selected camera, and a grid requests the other cameras as needed. Cached previews and telemetry are invalidated when a source file changes. Missing telemetry is still shown as unavailable, never invented. These caches use additional disk space and can be removed while the app is stopped; footage and notes are separate.
+| Platform | Typical `PUID` / `PGID` | Example `FOOTAGE_PATH` | Example `DATA_PATH` |
+|---|---|---|---|
+| **Unraid** | `99` / `100` | `/mnt/user/Dashcam` | `/mnt/user/appdata/glovebox-library/data` |
+| **Synology DSM** | `1026` / `100` (check `id`) | `/volume1/dashcam` | `/volume1/docker/glovebox-library/data` |
+| **TrueNAS SCALE** | `568` / `568` (or `id`) | `/mnt/pool/dashcam` | `/mnt/pool/apps/glovebox-library/data` |
+| **Linux / Proxmox** | `1000` / `1000` (check `id`) | `/srv/dashcam` | `./data` |
 
-Open a recording, add tags such as `incident, insurance` and a note, then choose **Save notes** or **Keep original footage**. The **Kept** page lists kept recordings even after the originals are cleaned up.
+*(Upgrading from an older setup? `TESLACAM_PATH` is still accepted as a fallback if `FOOTAGE_PATH` is unset.)*
 
-- Saved and Sentry events keep every camera file in the event, plus its JSON and images.
-- Drives keep every minute and camera of the drive.
-- Files must have been untouched for two minutes, so a recording still uploading can't be kept half-finished. A copy that fails is never shown as kept.
-- Copies are byte-for-byte, with SHA-256 checksums in a manifest.
-- **Kept footage never expires and has no size limit.** Remove bundles from `KEEP_PATH` by hand when you no longer need them, while the app is stopped. Back up `KEEP_PATH` and `DATA_PATH`.
+### 2. Direct NFS Share
 
-A drive whose first minute is cleaned up becomes a new drive with its own notes. Encrypted recordings (`EncryptedClips`) are not shown.
+Mount an NFSv4 export directly into the container read-only (no local copy):
 
-## Footage elsewhere
+1. Download [`compose.nfs.yaml`](compose.nfs.yaml) next to `compose.yaml`.
+2. Add to `.env`:
+   ```env
+   NFS_HOST=192.168.1.10
+   NFS_EXPORT=/export/dashcam
+   ```
+3. Start with both Compose files:
+   ```bash
+   docker compose -f compose.yaml -f compose.nfs.yaml up -d
+   ```
 
-### NFS
+### 3. Direct SMB / CIFS Share
 
-To read the footage straight from an NFS export, set `NFS_HOST` and `NFS_EXPORT` in `.env`, download [`compose.nfs.yaml`](compose.nfs.yaml) too, and start with:
+Mount a Windows, Unraid, Synology, or TrueNAS SMB share directly read-only (requires `cifs-utils` on the Docker host):
 
-```bash
-docker compose -f compose.yaml -f compose.nfs.yaml up -d
-```
+1. Download [`compose.smb.yaml`](compose.smb.yaml) next to `compose.yaml`.
+2. Add to `.env`:
+   ```env
+   SMB_HOST=192.168.1.10
+   SMB_SHARE=Dashcam
+   SMB_USER=glovebox
+   SMB_PASS=your-password
+   ```
+3. Start with both Compose files:
+   ```bash
+   docker compose -f compose.yaml -f compose.smb.yaml up -d
+   ```
 
-### Copying from SMB, SFTP, cloud storage or rsync
+### 4. Cloud Storage & Remote NAS (S3, Backblaze B2, Cloudflare R2, Google Drive, OneDrive, Dropbox, SFTP, WebDAV)
 
-The optional importer copies footage from other places into `IMPORT_PATH` every 15 minutes. It never deletes anything, either locally or on the remote.
+Use the optional **`importer`** service (powered by [rclone](https://rclone.org/overview/)) to periodically pull new recordings into `IMPORT_PATH` every 15 minutes. The importer is **copy-only** — it never deletes files locally or on the remote.
 
-1. Create `sources.json` next to `compose.yaml`, following [`sources.example.json`](sources.example.json). `source` is the folder holding `RecentClips`, `SavedClips` and `SentryClips`; `name` is the local folder it's copied into and must be unique.
-2. For SMB, SFTP or cloud storage, set up an [rclone](https://rclone.org/overview/) remote:
-
+1. Configure your rclone remote interactively (saved in `DATA_PATH/rclone/rclone.conf`):
    ```bash
    docker compose --profile remote run --rm --entrypoint rclone importer config --config /config/rclone/rclone.conf
    ```
+   Follow the prompts for your provider (`s3`, `b2`, `drive`, `onedrive`, `dropbox`, `smb`, `sftp`, `webdav`, etc.).
 
-   Then use it as a source, for example `"source": "nas:TeslaCam"` or `"source": "s3:car-backups/TeslaCam"`.
-3. For rsync over SSH, put the key, `known_hosts` and an SSH `config` in `DATA_PATH/ssh`, and use a source such as `archive-nas:/srv/TeslaCam/`. Verify the server's fingerprint before trusting it.
-4. Start it:
+2. Create `sources.json` next to `compose.yaml` (see [`sources.example.json`](sources.example.json)):
+   ```json
+   [
+     {
+       "name": "b2-car",
+       "type": "rclone",
+       "source": "b2:my-glovebox-bucket/footage"
+     },
+     {
+       "name": "gdrive",
+       "type": "rclone",
+       "source": "gdrive:Glovebox"
+     }
+   ]
+   ```
+   - `name`: unique subfolder name created inside `IMPORT_PATH` (also shown as the source label in the UI).
+   - `source`: rclone remote path holding `RecentClips`, `SavedClips`, and `SentryClips`.
 
+3. Start both the library and the importer:
    ```bash
    docker compose --profile remote up -d
    docker compose logs -f importer
    ```
 
-## Build from source
+### 5. Rsync over SSH or Rsync Daemon
+
+The `importer` service also supports `rsync` sources:
+
+1. For **rsync over SSH**, place your SSH private key, `known_hosts` (verify host fingerprints first), and an SSH `config` in `DATA_PATH/ssh/`.
+2. Add an entry to `sources.json`:
+   ```json
+   [
+     {
+       "name": "ssh-nas",
+       "type": "rsync",
+       "source": "glovebox@nas.example:/srv/dashcam/"
+     },
+     {
+       "name": "rsync-daemon",
+       "type": "rsync",
+       "source": "rsync://nas.example/dashcam/"
+     }
+   ]
+   ```
+3. Start with `docker compose --profile remote up -d`.
+
+---
+
+## Configuration Reference
+
+All settings live in `.env` (see [`.env.example`](.env.example)):
+
+| Variable | Default | Description |
+|---|---|---|
+| `FOOTAGE_PATH` | *(required)* | Local dashcam footage folder, mounted read-only (`TESLACAM_PATH` also supported) |
+| `PORT` | `5500` | Web UI port |
+| `KEEP_PATH` | `./keep` | Durable storage for kept original recordings |
+| `DATA_PATH` | `./data` | SQLite notes/tags, scrub sprites, telemetry cache, and HLS cache |
+| `IMPORT_PATH` | `./imports` | Destination folder for the optional remote `importer` |
+| `PUID` / `PGID` | `1000` / `1000` | Container user/group IDs (Unraid: `99` / `100`) |
+| `TZ` | `UTC` | Timezone for logs and timestamps |
+| `DRIVE_GAP_SECONDS` | `300` | Gap between consecutive minutes that starts a new drive |
+| `HLS_CACHE_MAX_BYTES` | `2147483648` | Max LRU disk cache size (bytes) for lossless HLS fMP4 segments (default `2 GiB`) |
+| `IMPORT_INTERVAL` | `900` | Remote importer sync interval in seconds (15 minutes) |
+| `VERSION` | `latest` | Docker image tag |
+
+---
+
+## Viewer Shortcuts
+
+| Key | Action |
+|---|---|
+| `Space` or `K` | Play / Pause |
+| `←` / `→` or `J` / `L` | Skip back / forward 5 seconds |
+| `,` / `.` | Step back / forward 1 frame (when paused) |
+| `[` / `]` | Jump to previous / next minute |
+| `1` – `6` | Switch camera (Front, Rear, Left/Right Repeaters, Left/Right Pillars) |
+| `G` | Toggle 6-camera Grid view |
+| `C` | Open / close Clip Export panel (In/Out download) |
+| `H` | Toggle Telemetry HUD overlay |
+| `I` | Open / close Clip Details & Telemetry drawer |
+| `F` | Toggle fullscreen |
+| `Esc` | Close open panel or exit viewer |
+
+---
+
+## Keep & Retention
+
+Open any recording, add tags (e.g., `incident, insurance`) and notes, and click **Save notes** or **Keep original footage**:
+
+- Saved and Sentry events retain every camera file plus their JSON and thumbnail sidecars.
+- Drives retain every minute and camera in the drive.
+- Files must be untouched for 2 minutes (`SETTLE_SECONDS=120`) so in-progress uploads are never copied half-finished.
+- Copies are byte-for-byte verified with SHA-256 checksums in `manifest.json` and published atomically.
+- **Kept footage never expires.** Delete bundles from `KEEP_PATH` manually (while the container is stopped) when you no longer need them, and include `KEEP_PATH` and `DATA_PATH` in your backups.
+
+Encrypted recordings (`EncryptedClips`) are intentionally hidden and never decrypted. Caches inside `DATA_PATH` (`scrub/`, `telemetry/`, `hls/`, `previews/`) can be safely deleted while the container is stopped and will regenerate on demand.
+
+---
+
+## Build from Source & Tests
 
 ```bash
 git clone https://github.com/lubaxe/glovebox-archive.git && cd glovebox-archive
-cp .env.example .env   # set TESLACAM_PATH
+cp .env.example .env   # set FOOTAGE_PATH
 docker compose -f compose.yaml -f compose.build.yaml up -d --build
 ```
 
-Tests:
+Run the full test suite:
 
 ```bash
 pip install -r library/requirements.txt
-(cd library && python -m unittest test_app)
-(cd importer && python -m unittest test_import)
+(cd library && python -m unittest test_app -v)
+(cd importer && python -m unittest test_import -v)
 node --test library/static/player.test.mjs library/static/scrub.test.mjs
 (cd library/recording && go test ./...)
 ```
 
-How playback and telemetry work: [`library/VIEWER.md`](library/VIEWER.md).
+Technical details on playback and telemetry: [`library/VIEWER.md`](library/VIEWER.md).
 
 ## License
 
-GPL-3.0; see [LICENSE](LICENSE). The viewer is adapted from Glovebox; see [`library/NOTICE.md`](library/NOTICE.md). Glovebox is not affiliated with Tesla.
+GPL-3.0; see [LICENSE](LICENSE). The viewer is adapted from [Glovebox](https://github.com/lubaxe/glovebox); see [`library/NOTICE.md`](library/NOTICE.md) for full attribution and third-party notices. Glovebox Library is not affiliated with Tesla.
