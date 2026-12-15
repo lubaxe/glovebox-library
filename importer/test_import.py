@@ -10,13 +10,13 @@ spec.loader.exec_module(module)
 
 class ConnectorTests(unittest.TestCase):
     def test_rclone_is_copy_with_partial_exclusion(self):
-        command = module.command({'type': 'rclone', 'source': 'nas:TeslaCam'}, Path('/imports/nas'))
-        self.assertEqual(command[:3], ['rclone', 'copy', 'nas:TeslaCam'])
+        command = module.command({'type': 'rclone', 'source': 'nas:glovebox'}, Path('/imports/nas'))
+        self.assertEqual(command[:3], ['rclone', 'copy', 'nas:glovebox'])
         self.assertNotIn('sync', command)
         self.assertIn('*.partial', command)
 
     def test_rsync_has_no_delete_and_enforces_host_keys(self):
-        command = module.command({'type': 'rsync', 'source': 'nas:/TeslaCam/'}, Path('/imports/nas'))
+        command = module.command({'type': 'rsync', 'source': 'nas:/glovebox/'}, Path('/imports/nas'))
         self.assertFalse(any(arg.startswith('--delete') for arg in command))
         self.assertIn('StrictHostKeyChecking=yes', command[command.index('-e') + 1])
 

@@ -59,8 +59,6 @@ Set `FOOTAGE_PATH`, `PUID`, and `PGID` in `.env` so the container user has read 
 | **TrueNAS SCALE** | `568` / `568` (or `id`) | `/mnt/pool/dashcam` | `/mnt/pool/apps/glovebox-library/data` |
 | **Linux / Proxmox** | `1000` / `1000` (check `id`) | `/srv/dashcam` | `./data` |
 
-*(Upgrading from an older setup? `TESLACAM_PATH` is still accepted as a fallback if `FOOTAGE_PATH` is unset.)*
-
 ### 2. Direct NFS Share
 
 Mount an NFSv4 export directly into the container read-only (no local copy):
@@ -157,7 +155,7 @@ All settings live in `.env` (see [`.env.example`](.env.example)):
 
 | Variable | Default | Description |
 |---|---|---|
-| `FOOTAGE_PATH` | *(required)* | Local dashcam footage folder, mounted read-only (`TESLACAM_PATH` also supported) |
+| `FOOTAGE_PATH` | *(required)* | Local Glovebox footage folder, mounted read-only |
 | `PORT` | `5500` | Web UI port |
 | `KEEP_PATH` | `./keep` | Durable storage for kept original recordings |
 | `DATA_PATH` | `./data` | SQLite notes/tags, scrub sprites, telemetry cache, and HLS cache |

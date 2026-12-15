@@ -18,7 +18,7 @@ services:
     volumes:
       # The folder holding RecentClips / SavedClips / SentryClips. Read-only:
       # Glovebox Library never modifies or deletes your source footage.
-      - ${FOOTAGE_PATH:-${TESLACAM_PATH:?Set FOOTAGE_PATH in .env to your footage folder}}:/sources/local:ro
+      - ${FOOTAGE_PATH:?Set FOOTAGE_PATH in .env to your footage folder}:/sources/local:ro
       - ${IMPORT_PATH:-./imports}:/sources/imports:ro
       # Kept originals: durable copies that outlive normal retention cleanup.
       - ${KEEP_PATH:-./keep}:/retained
