@@ -913,6 +913,11 @@ a.stat:hover .stat-head::after { transform: translateX(2px); color: var(--accent
   background: rgba(10, 12, 16, .8); color: #f3f6fb; border-color: rgba(255, 255, 255, .16);
 }
 .clip-field select option { color: #0f172a; background: #ffffff; }
+.clip-check {
+  display: flex; align-items: flex-start; gap: 9px; cursor: pointer;
+  font-size: 12px; color: #cbd5e1; line-height: 1.4;
+}
+.clip-check input { width: 16px; height: 16px; margin-top: 2px; accent-color: #3b82f6; flex: none; }
 .clip-export-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .clip-export-status { margin: 0; font-size: 12px; color: #93c5fd; min-height: 16px; }
 .clip-export-status:empty { display: none; }

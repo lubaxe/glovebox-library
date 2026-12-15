@@ -1,4 +1,6 @@
 """Lossless on-demand HLS (fMP4) virtual stitching and clip export helpers."""
+import bisect
+from datetime import datetime, timedelta
 import math
 import os
 from pathlib import Path
@@ -237,23 +239,224 @@ class HlsCache:
             self.prune_lock.release()
 
 
-def export_clip(clip_segments, start_sec, end_sec, output_path, grid=False, camera_order=None):
+HUD_HEIGHT = 88
+HUD_FPS = 10
+FONT_BOLD_CANDIDATES = (
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    'C:/Windows/Fonts/arialbd.ttf',
+    '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
+)
+FONT_REG_CANDIDATES = (
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    'C:/Windows/Fonts/arial.ttf',
+    '/System/Library/Fonts/Supplemental/Arial.ttf',
+)
+
+
+def _load_font(candidates, size):
+    from PIL import ImageFont
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            try:
+                return ImageFont.truetype(candidate, size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _sample_at(samples, times, offset):
+    if not samples:
+        return None
+    idx = bisect.bisect_right(times, offset) - 1
+    if idx < 0:
+        return None
+    sample = samples[idx]
+    if offset - sample['time'] > 2.0:
+        return None
+    return sample
+
+
+def _render_hud_frame(width, height, sample, clock_text, cam_label, unit, fonts):
+    """Render one crisp 88px bottom telemetry bar frame (zero camera obstruction)."""
+    from PIL import Image, ImageDraw
+    img = Image.new('RGB', (width, height), (10, 12, 16))
+    draw = ImageDraw.Draw(img)
+    # Subtle top divider line separating the telemetry bar from the camera footage
+    draw.line([(0, 0), (width, 0)], fill=(38, 48, 66), width=2)
+
+    f_clock, f_sub, f_speed, f_unit, f_badge, f_small = fonts
+    cy = height // 2
+
+    # 1. Left: live timestamp + camera label
+    draw.text((22, 18), clock_text, fill=(243, 246, 251), font=f_clock)
+    draw.text((22, 49), cam_label, fill=(148, 163, 184), font=f_sub)
+
+    if sample is None:
+        msg = 'No recorded vehicle telemetry for this segment'
+        draw.text((width // 2 - 190, cy - 10), msg, fill=(148, 163, 184), font=f_sub)
+        return img
+
+    # Layout anchor points scaled cleanly for 1280px or 1920px width
+    cx = int(width * 0.40)
+
+    # 2. Gear pill (P / D / R / N)
+    gear_map = {0: 'P', 1: 'D', 2: 'R', 3: 'N'}
+    gear = gear_map.get(sample.get('gear'), '—')
+    gear_x = cx - 150
+    draw.rounded_rectangle([gear_x - 22, cy - 22, gear_x + 22, cy + 22], radius=22,
+                           fill=(23, 37, 64), outline=(59, 130, 246), width=2)
+    draw.text((gear_x - 8, cy - 13), gear, fill=(96, 165, 250), font=f_badge)
+
+    # 3. Left blinker, Speed + unit, Right blinker
+    left_on = bool(sample.get('left'))
+    right_on = bool(sample.get('right'))
+    lx = cx - 92
+    lcol = (52, 211, 153) if left_on else (42, 52, 68)
+    draw.polygon([(lx - 14, cy), (lx + 2, cy - 12), (lx + 2, cy - 5), (lx + 14, cy - 5),
+                  (lx + 14, cy + 5), (lx + 2, cy + 5), (lx + 2, cy + 12)], fill=lcol)
+
+    mps = float(sample.get('speed_mps') or 0.0)
+    spd = int(round(mps * (3.6 if unit == 'kmh' else 2.23693629)))
+    spd_str = str(max(0, spd))
+    bbox = draw.textbbox((0, 0), spd_str, font=f_speed)
+    sw = bbox[2] - bbox[0]
+    draw.text((cx - sw // 2, 12), spd_str, fill=(248, 250, 252), font=f_speed)
+    unit_str = 'km/h' if unit == 'kmh' else 'MPH'
+    ubox = draw.textbbox((0, 0), unit_str, font=f_unit)
+    uw = ubox[2] - ubox[0]
+    draw.text((cx - uw // 2, 57), unit_str, fill=(148, 163, 184), font=f_unit)
+
+    rx = cx + 92
+    rcol = (52, 211, 153) if right_on else (42, 52, 68)
+    draw.polygon([(rx + 14, cy), (rx - 2, cy - 12), (rx - 2, cy - 5), (rx - 14, cy - 5),
+                  (rx - 14, cy + 5), (rx - 2, cy + 5), (rx - 2, cy + 12)], fill=rcol)
+
+    # 4. Self-Driving / Autopilot badge + Rotating Steering Wheel
+    ap = int(sample.get('autopilot') or 0)
+    ap_names = {0: 'MANUAL', 1: 'SELF DRIVING', 2: 'AUTOSTEER', 3: 'TACC'}
+    ap_text = ap_names.get(ap, 'ASSIST')
+    assisted = ap > 0
+    ap_x = int(width * 0.60)
+    pill_fill = (23, 45, 84) if assisted else (24, 30, 42)
+    pill_border = (96, 165, 250) if assisted else (51, 65, 85)
+    pill_fg = (147, 197, 253) if assisted else (148, 163, 184)
+    draw.rounded_rectangle([ap_x - 86, cy - 19, ap_x + 86, cy + 19], radius=19,
+                           fill=pill_fill, outline=pill_border, width=2)
+    abox = draw.textbbox((0, 0), ap_text, font=f_small)
+    aw = abox[2] - abox[0]
+    draw.text((ap_x - aw // 2, cy - 8), ap_text, fill=pill_fg, font=f_small)
+
+    # Steering wheel icon rotated by steering_deg
+    wx = ap_x + 122
+    wr = 21
+    wcol = (96, 165, 250) if assisted else (203, 213, 225)
+    wbg = (23, 45, 84) if assisted else (24, 30, 42)
+    draw.ellipse([wx - wr - 4, cy - wr - 4, wx + wr + 4, cy + wr + 4], fill=wbg)
+    draw.ellipse([wx - wr, cy - wr, wx + wr, cy + wr], outline=wcol, width=3)
+    deg = float(sample.get('steering_deg') or 0.0)
+    rad = math.radians(deg)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    def rot(px, py):
+        return (wx + px * cos_a - py * sin_a, cy + px * sin_a + py * cos_a)
+    # Horizontal top spoke + vertical bottom spoke
+    draw.line([rot(-wr + 2, -2), rot(wr - 2, -2)], fill=wcol, width=3)
+    draw.line([rot(0, 0), rot(0, wr - 2)], fill=wcol, width=3)
+    draw.ellipse([wx - 4, cy - 4, wx + 4, cy + 4], fill=wcol)
+    draw.text((wx + wr + 10, cy - 9), f'{deg:+.0f}°', fill=(148, 163, 184), font=f_small)
+
+    # 5. Right: BRAKE pill + GAS live bar
+    bx = width - 275
+    brake_on = bool(sample.get('brake'))
+    b_fill = (127, 29, 29) if brake_on else (24, 30, 42)
+    b_border = (239, 68, 68) if brake_on else (51, 65, 85)
+    b_fg = (254, 202, 202) if brake_on else (100, 116, 139)
+    draw.rounded_rectangle([bx, cy - 19, bx + 84, cy + 19], radius=10,
+                           fill=b_fill, outline=b_border, width=2)
+    draw.text((bx + 16, cy - 8), 'BRAKE', fill=b_fg, font=f_small)
+
+    gx = width - 176
+    accel = max(0.0, min(1.0, float(sample.get('accelerator') or 0.0)))
+    pct = int(round(accel * 100))
+    draw.text((gx, 16), f'GAS  {pct}%', fill=(226, 232, 240) if pct > 1 else (148, 163, 184), font=f_small)
+    bar_w = 150
+    draw.rounded_rectangle([gx, 42, gx + bar_w, 60], radius=6, fill=(24, 30, 42), outline=(51, 65, 85), width=1)
+    if pct > 0:
+        fill_w = max(8, int(bar_w * accel))
+        draw.rounded_rectangle([gx, 42, gx + fill_w, 60], radius=6, fill=(59, 130, 246))
+
+    return img
+
+
+def _build_hud_track(width, duration, samples, start_dt, cam_label, unit, output_path):
+    """Generate a lightweight MP4 of the bottom telemetry bar at HUD_FPS."""
+    times = [s['time'] for s in samples]
+    total_frames = max(1, int(math.ceil(duration * HUD_FPS)))
+    fonts = (
+        _load_font(FONT_BOLD_CANDIDATES, 22),  # clock
+        _load_font(FONT_REG_CANDIDATES, 14),   # subtitle
+        _load_font(FONT_BOLD_CANDIDATES, 38),  # speed
+        _load_font(FONT_BOLD_CANDIDATES, 13),  # unit
+        _load_font(FONT_BOLD_CANDIDATES, 22),  # gear
+        _load_font(FONT_BOLD_CANDIDATES, 14),  # small labels
+    )
+    proc = subprocess.Popen(
+        ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+         '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{width}x{HUD_HEIGHT}',
+         '-r', str(HUD_FPS), '-i', 'pipe:0',
+         '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '18',
+         '-pix_fmt', 'yuv420p', '-y', str(output_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    )
+    try:
+        for i in range(total_frames):
+            t = i / HUD_FPS
+            sample = _sample_at(samples, times, t)
+            clock_text = (start_dt + timedelta(seconds=t)).strftime('%Y-%m-%d  %H:%M:%S') if start_dt else f'+{t:06.1f}s'
+            frame = _render_hud_frame(width, HUD_HEIGHT, sample, clock_text, cam_label, unit, fonts)
+            proc.stdin.write(frame.tobytes())
+        proc.stdin.close()
+        _, err = proc.communicate(timeout=120)
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, 'ffmpeg', stderr=err)
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+
+
+def export_clip(clip_segments, start_sec, end_sec, output_path, grid=False, camera_order=None,
+                telemetry_samples=None, start_dt=None, cam_label='FRONT CAMERA', unit='mph', include_hud=True):
     """Export a time range [start_sec, end_sec] across one or more 1-minute clips.
 
-    clip_segments is a list of dicts:
-        {'offset': float, 'duration': float, 'cameras': {cam_name: Path}}
-    When grid=False, 'cameras' has a single entry for the requested camera.
-    When grid=True, composites up to 6 cameras into a 1920x1080 3x2 grid MP4.
+    When include_hud=True, renders a dedicated 88px telemetry bar cleanly BELOW
+    the camera video(s) using vstack so no camera pixels are ever obstructed.
     """
     duration = max(0.5, min(600.0, float(end_sec) - float(start_sec)))
-    if not grid:
-        return _export_single_camera(clip_segments, start_sec, duration, output_path)
-    return _export_grid(clip_segments, start_sec, duration, output_path, camera_order or [
-        'front', 'back', 'left_repeater', 'right_repeater', 'left_pillar', 'right_pillar'
-    ])
+    hud_path = None
+    if include_hud:
+        fd, name = tempfile.mkstemp(dir=Path(output_path).parent, suffix='.hud.mp4')
+        os.close(fd)
+        hud_path = Path(name)
+    try:
+        if hud_path is not None:
+            hud_width = 1920 if grid else 1280
+            _build_hud_track(
+                hud_width, duration, telemetry_samples or [], start_dt,
+                'ALL 6 CAMERAS' if grid else cam_label, unit, hud_path
+            )
+        if not grid:
+            return _export_single_camera(clip_segments, start_sec, duration, output_path, hud_path=hud_path)
+        return _export_grid(
+            clip_segments, start_sec, duration, output_path,
+            camera_order or ['front', 'back', 'left_repeater', 'right_repeater', 'left_pillar', 'right_pillar'],
+            hud_path=hud_path
+        )
+    finally:
+        if hud_path is not None:
+            hud_path.unlink(missing_ok=True)
 
 
-def _export_single_camera(clip_segments, start_sec, duration, output_path):
+def _export_single_camera(clip_segments, start_sec, duration, output_path, hud_path=None):
     selected = []
     end_sec = start_sec + duration
     for seg in clip_segments:
@@ -267,34 +470,57 @@ def _export_single_camera(clip_segments, start_sec, duration, output_path):
     if not selected:
         raise ValueError('No video available in the selected time range')
     local_start = max(0.0, start_sec - selected[0][0])
-    if len(selected) == 1:
-        cmd = [
-            'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
-            '-ss', f'{local_start:.3f}', '-i', str(selected[0][1]),
-            '-t', f'{duration:.3f}', '-c', 'copy', '-an', '-movflags', '+faststart',
-            '-y', str(output_path)
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120, check=True)
-        return
-    with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False, encoding='utf-8') as concat:
-        for _, path in selected:
-            escaped = str(path).replace("'", "'\\''")
-            concat.write(f"file '{escaped}'\n")
-        concat_path = Path(concat.name)
+    concat_path = None
     try:
-        cmd = [
-            'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
-            '-f', 'concat', '-safe', '0', '-i', str(concat_path),
-            '-ss', f'{local_start:.3f}', '-t', f'{duration:.3f}',
-            '-c', 'copy', '-an', '-movflags', '+faststart',
+        if len(selected) > 1:
+            with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False, encoding='utf-8') as concat:
+                for _, path in selected:
+                    escaped = str(path).replace("'", "'\\''")
+                    concat.write(f"file '{escaped}'\n")
+                concat_path = Path(concat.name)
+        if hud_path is None:
+            if concat_path is None:
+                cmd = [
+                    'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                    '-ss', f'{local_start:.3f}', '-i', str(selected[0][1]),
+                    '-t', f'{duration:.3f}', '-c', 'copy', '-an', '-movflags', '+faststart',
+                    '-y', str(output_path)
+                ]
+            else:
+                cmd = [
+                    'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                    '-f', 'concat', '-safe', '0', '-i', str(concat_path),
+                    '-ss', f'{local_start:.3f}', '-t', f'{duration:.3f}',
+                    '-c', 'copy', '-an', '-movflags', '+faststart',
+                    '-y', str(output_path)
+                ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120, check=True)
+            return
+
+        # Re-encode with the dedicated 1280x88 telemetry bar cleanly stacked BELOW the video.
+        cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin']
+        if concat_path is None:
+            cmd += ['-ss', f'{local_start:.3f}', '-t', f'{duration:.3f}', '-i', str(selected[0][1])]
+            v_filter = '[0:v]setpts=PTS-STARTPTS,scale=1280:-2,setsar=1[main]'
+        else:
+            cmd += ['-f', 'concat', '-safe', '0', '-i', str(concat_path)]
+            v_filter = (f'[0:v]trim=start={local_start:.3f}:duration={duration:.3f},'
+                        f'setpts=PTS-STARTPTS,scale=1280:-2,setsar=1[main]')
+        cmd += [
+            '-i', str(hud_path),
+            '-filter_complex', f'{v_filter};[1:v]setpts=PTS-STARTPTS[hud];[main][hud]vstack=inputs=2[out]',
+            '-map', '[out]', '-t', f'{duration:.3f}',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21',
+            '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
             '-y', str(output_path)
         ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120, check=True)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=240, check=True)
     finally:
-        concat_path.unlink(missing_ok=True)
+        if concat_path is not None:
+            concat_path.unlink(missing_ok=True)
 
 
-def _export_grid(clip_segments, start_sec, duration, output_path, camera_order):
+def _export_grid(clip_segments, start_sec, duration, output_path, camera_order, hud_path=None):
     end_sec = start_sec + duration
     temp_files = []
     inputs = []
@@ -346,14 +572,23 @@ def _export_grid(clip_segments, start_sec, duration, output_path, camera_order):
                         f'pad=640:360:(ow-iw)/2:(oh-ih)/2:color=0x0a0c10,setsar=1[v{slot}]'
                     )
                 input_idx += 1
-        filter_parts.append(
-            '[v0][v1][v2][v3][v4][v5]xstack=inputs=6:'
-            'layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0[out]'
-        )
+        if hud_path is not None:
+            cmd += ['-i', str(hud_path)]
+            filter_parts.append(
+                '[v0][v1][v2][v3][v4][v5]xstack=inputs=6:'
+                'layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0[grid]'
+            )
+            filter_parts.append(f'[{input_idx}:v]setpts=PTS-STARTPTS[hud]')
+            filter_parts.append('[grid][hud]vstack=inputs=2[out]')
+        else:
+            filter_parts.append(
+                '[v0][v1][v2][v3][v4][v5]xstack=inputs=6:'
+                'layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0[out]'
+            )
         cmd += [
             '-filter_complex', ';'.join(filter_parts),
             '-map', '[out]', '-t', f'{duration:.3f}',
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
             '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
             '-y', str(output_path)
         ]

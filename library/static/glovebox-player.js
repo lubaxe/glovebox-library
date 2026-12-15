@@ -443,15 +443,17 @@ const player = {
     const eventId = this.hlsSnapshot || Object.values(this.clips[0]?.cameras || {})[0]?.snapshot;
     if (!eventId) return;
     const mode = modeSel?.value === 'grid' ? 'grid' : (this.selectedCamera === 'grid' ? 'front' : this.selectedCamera);
+    const includeHud = $('#clip-include-hud') ? $('#clip-include-hud').checked : true;
+    const unit = this.speedUnit === 'kmh' ? 'kmh' : 'mph';
     const start = Math.max(0, this.clipIn);
     const end = Math.min(this.duration, this.clipOut);
     if (end - start < 0.5) {
       if (status) status.textContent = 'Select at least 0.5 seconds.';
       return;
     }
-    const url = `/api/events/${encodeURIComponent(eventId)}/export?start=${start.toFixed(3)}&end=${end.toFixed(3)}&camera=${encodeURIComponent(mode)}`;
+    const url = `/api/events/${encodeURIComponent(eventId)}/export?start=${start.toFixed(3)}&end=${end.toFixed(3)}&camera=${encodeURIComponent(mode)}&hud=${includeHud ? '1' : '0'}&unit=${unit}`;
     if (btn) btn.disabled = true;
-    if (status) status.textContent = mode === 'grid' ? 'Rendering 6-camera grid MP4…' : 'Preparing lossless MP4 clip…';
+    if (status) status.textContent = (mode === 'grid' || includeHud) ? 'Rendering clip with telemetry bar…' : 'Preparing lossless MP4 clip…';
     try {
       const response = await fetch(url);
       if (!response.ok) {

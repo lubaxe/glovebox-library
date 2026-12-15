@@ -144,10 +144,14 @@
           <div class="clip-field">
             <label for="clip-camera-mode">Camera output</label>
             <select id="clip-camera-mode">
-              <option value="current">Selected camera (Lossless, instant)</option>
+              <option value="current">Selected camera</option>
               <option value="grid">All 6 cameras (3×2 Grid MP4)</option>
             </select>
           </div>
+          <label class="clip-check">
+            <input id="clip-include-hud" type="checkbox" checked>
+            <span>Include telemetry bar below video (Speed, FSD, Steering, Gas, Brake)</span>
+          </label>
           <div class="clip-export-foot">
             <span id="clip-duration-label" class="muted">30s clip</span>
             <button id="clip-download-btn" type="button" class="btn btn-primary"><svg><use href="#i-download"/></svg> Download clip</button>

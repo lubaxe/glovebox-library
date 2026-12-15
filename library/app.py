@@ -539,6 +539,8 @@ def export_event_clip(event_id):
     camera = request.args.get('camera', 'front')
     if camera != 'grid' and not CAMERA_NAME.fullmatch(camera):
         abort(400)
+    include_hud = request.args.get('hud', '1') != '0'
+    unit = 'kmh' if request.args.get('unit') == 'kmh' else 'mph'
     try:
         start_sec = float(request.args.get('start', '0'))
         end_sec = float(request.args.get('end', '30'))
@@ -564,24 +566,63 @@ def export_event_clip(event_id):
         if camera == 'grid':
             sample = cams.get('front') or next(iter(cams.values()))
             dur = mp4_duration(sample)
-            segments.append({'offset': cursor, 'duration': dur, 'cameras': cams})
+            segments.append({'stamp': stamp, 'offset': cursor, 'duration': dur, 'cameras': cams})
         elif camera in cams:
             dur = mp4_duration(cams[camera])
-            segments.append({'offset': cursor, 'duration': dur, 'cameras': {camera: cams[camera]}})
+            segments.append({'stamp': stamp, 'offset': cursor, 'duration': dur, 'cameras': {camera: cams[camera]}})
         else:
             sample = cams.get('front') or next(iter(cams.values()))
             dur = mp4_duration(sample)
-            segments.append({'offset': cursor, 'duration': dur, 'cameras': {}})
+            segments.append({'stamp': stamp, 'offset': cursor, 'duration': dur, 'cameras': {}})
         cursor += dur
     if not segments:
         abort(404)
+    # Collect and merge vehicle telemetry samples across spanned minutes
+    telemetry_samples = []
+    start_dt = None
+    for seg in segments:
+        seg_end = seg['offset'] + seg['duration']
+        if seg_end <= start_sec or seg['offset'] >= end_sec:
+            continue
+        if start_dt is None:
+            try:
+                base = datetime.strptime(seg['stamp'], '%Y-%m-%d_%H-%M-%S')
+                start_dt = base + timedelta(seconds=max(0.0, start_sec - seg['offset']))
+            except ValueError:
+                pass
+        if include_hud and RECORDING_SERVER:
+            telem_path = seg['cameras'].get('front') or next(iter(seg['cameras'].values()), None)
+            if telem_path is not None:
+                try:
+                    data = cached_telemetry(telem_path, DATA / 'telemetry', lambda p=telem_path: fetch_telemetry(p, RECORDING_SERVER))
+                    for s in data.get('samples', []):
+                        t = seg['offset'] + float(s.get('time', 0)) - start_sec
+                        if -2.0 <= t <= (end_sec - start_sec) + 2.0:
+                            telemetry_samples.append({**s, 'time': t})
+                except (OSError, URLError, ValueError, HTTPError):
+                    pass
+    telemetry_samples.sort(key=lambda s: s['time'])
+    cam_labels = {
+        'front': 'FRONT CAMERA', 'back': 'REAR CAMERA',
+        'left_repeater': 'LEFT REPEATER', 'right_repeater': 'RIGHT REPEATER',
+        'left_pillar': 'LEFT PILLAR', 'right_pillar': 'RIGHT PILLAR',
+    }
+    cam_label = cam_labels.get(camera, camera.replace('_', ' ').upper())
     export_dir = DATA / 'exports'
     export_dir.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(dir=export_dir, suffix='.mp4')
     os.close(fd)
     output_path = Path(temp_name)
     try:
-        export_clip(segments, start_sec, end_sec, output_path, grid=(camera == 'grid'))
+        export_clip(
+            segments, start_sec, end_sec, output_path,
+            grid=(camera == 'grid'),
+            telemetry_samples=telemetry_samples,
+            start_dt=start_dt,
+            cam_label=cam_label,
+            unit=unit,
+            include_hud=include_hud,
+        )
     except ValueError as exc:
         output_path.unlink(missing_ok=True)
         return jsonify(error=str(exc)), 400
