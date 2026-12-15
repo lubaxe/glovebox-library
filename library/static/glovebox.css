@@ -553,15 +553,20 @@ a.stat:hover .stat-head::after { transform: translateX(2px); color: var(--accent
 .cinema-viewer .cams:not(.viewer-grid) .cam:not(.main) { display: none; }
 .cinema-viewer .cam video {
   width: 100%; height: 100%; object-fit: contain; display: block;
-  transform: translateZ(0); backface-visibility: hidden;
 }
 .cinema-viewer .cam video.spare {
   position: absolute; inset: 0; opacity: 0; pointer-events: none;
 }
+.cinema-viewer .cam video.swapping-out {
+  position: absolute; inset: 0; z-index: 0; pointer-events: none;
+}
+.cinema-viewer .cam video:not(.spare):not(.swapping-out) {
+  position: relative; z-index: 1;
+}
 .cinema-viewer .cam .label {
   display: none; position: absolute; left: 10px; bottom: 10px; z-index: 2;
   padding: 3px 8px; border-radius: 6px;
-  background: rgba(10, 12, 16, .72); backdrop-filter: blur(8px);
+  background: rgba(10, 12, 16, .82);
   border: 1px solid rgba(255, 255, 255, .12);
   color: #f3f6fb; font-size: 11px; font-weight: 650;
 }

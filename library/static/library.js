@@ -345,16 +345,33 @@ function watchPlayerLoading() {
     const box = player.videos[camera].parentElement;
     const label = el('span', { class: 'camera-loading', role: 'status' }, 'Loading camera…');
     box.append(label);
+    let loadingTimer = null;
     function update() {
       const video = player.videos[camera];
       if (!video) return;
       const loading = !!video.getAttribute('src') && !video.error && video.readyState < 2;
-      box.classList.toggle('stream-loading', loading);
       box.classList.toggle('stream-error', !!video.error);
       label.textContent = video.error ? 'Camera file is incomplete or cannot be decoded.' : 'Loading ' + (CAMERA_NAMES[camera] || camera) + '…';
       const choice = $('#camera-rail').querySelector('[data-camera="' + camera + '"]');
-      choice?.classList.toggle('loading', loading);
-      choice?.setAttribute('aria-busy', String(loading));
+      if (loading) {
+        if (!loadingTimer && !box.classList.contains('stream-loading')) {
+          // Debounce transient readyState dips (chunk fetches / minute swaps) so
+          // cameras don't flicker dark during normal playback.
+          loadingTimer = setTimeout(() => {
+            loadingTimer = null;
+            const current = player.videos[camera];
+            if (!current || !current.getAttribute('src') || current.error || current.readyState >= 2) return;
+            box.classList.add('stream-loading');
+            choice?.classList.add('loading');
+            choice?.setAttribute('aria-busy', 'true');
+          }, 450);
+        }
+      } else {
+        if (loadingTimer) { clearTimeout(loadingTimer); loadingTimer = null; }
+        box.classList.remove('stream-loading');
+        choice?.classList.remove('loading');
+        choice?.setAttribute('aria-busy', 'false');
+      }
     }
     for (const video of [player.videos[camera], player.spares[camera]])
       for (const event of ['loadstart', 'waiting', 'playing', 'loadeddata', 'canplay', 'error', 'emptied']) video.addEventListener(event, update);

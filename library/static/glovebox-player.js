@@ -453,16 +453,36 @@ const player = {
       const want = needed.has(cam) && file;
       if (swap && want && this.spares[cam].getAttribute('src')) {
         const next = this.spares[cam];
-        next.classList.remove('spare');
-        old.classList.add('spare');
+        next.classList.remove('spare', 'swapping-out');
+        old.pause();
+        // Keep the old last frame visible underneath until the new minute has
+        // actually decoded its first frame so minute transitions never flash black.
+        old.classList.remove('spare');
+        old.classList.add('swapping-out');
         next.playbackRate = this.speed;
         this.videos[cam] = next;
         this.spares[cam] = old;
-        unload(old);
+        const retireOld = () => {
+          if (this.spares[cam] !== old) return;
+          old.classList.remove('swapping-out');
+          old.classList.add('spare');
+          unload(old);
+        };
+        if (next.readyState >= 2) {
+          retireOld();
+        } else {
+          const timer = setTimeout(retireOld, 1500);
+          const done = () => { clearTimeout(timer); retireOld(); };
+          next.addEventListener('loadeddata', done, { once: true });
+          next.addEventListener('playing', done, { once: true });
+        }
       } else {
         old.pause();
+        old.classList.remove('swapping-out');
         if (want) old.src = mediaURL(file);
         else unload(old);
+        this.spares[cam].classList.remove('swapping-out');
+        this.spares[cam].classList.add('spare');
         unload(this.spares[cam]);
       }
       box.classList.toggle('missing', !file);
@@ -565,20 +585,23 @@ const player = {
     this.view = null;
   },
 
-  // Keeps the other cameras locked to the master using smooth proportional
-  // playbackRate adjustments (0.96–1.04x) instead of hard seeking, which
-  // would stall hardware decoders.
+  // Keeps the other cameras locked to the master using quantized proportional
+  // playbackRate adjustments (0.96–1.04x) with hysteresis so Safari/AVFoundation
+  // doesn't re-time hardware decoders on every timeupdate tick.
   onTime(v) {
     if (v !== this.master || this.seekTarget !== null || this.scrubbing) return;
     for (const other of this.active()) {
       if (other === v || other.readyState < 2) continue;
       const drift = other.currentTime - v.currentTime;
-      if (v.paused || Math.abs(drift) > 1.2) {
-        if (Math.abs(drift) > 0.1) other.currentTime = v.currentTime;
-        other.playbackRate = this.speed;
-      } else if (Math.abs(drift) > 0.035) {
-        const adjust = Math.max(-0.04, Math.min(0.04, -drift * 0.25));
-        other.playbackRate = this.speed * (1 + adjust);
+      const abs = Math.abs(drift);
+      if (v.paused || abs > 1.2) {
+        if (abs > 0.1) other.currentTime = v.currentTime;
+        if (other.playbackRate !== this.speed) other.playbackRate = this.speed;
+      } else if (abs > 0.075 || (other.playbackRate !== this.speed && abs > 0.03)) {
+        const raw = Math.max(-0.04, Math.min(0.04, -drift * 0.25));
+        const step = Math.round(raw / 0.02) * 0.02 || (drift > 0 ? -0.02 : 0.02);
+        const target = Number((this.speed * (1 + step)).toFixed(3));
+        if (Math.abs(other.playbackRate - target) > 0.005) other.playbackRate = target;
       } else if (other.playbackRate !== this.speed) {
         other.playbackRate = this.speed;
       }
