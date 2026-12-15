@@ -20,8 +20,8 @@ Requirements: Docker with Compose, and a folder containing your backed-up dashca
 
 ```bash
 mkdir glovebox-library && cd glovebox-library
-curl -fsSLO https://raw.githubusercontent.com/lubaxe/glovebox-archive/main/compose.yaml
-curl -fsSL -o .env https://raw.githubusercontent.com/lubaxe/glovebox-archive/main/.env.example
+curl -fsSLO https://raw.githubusercontent.com/lubaxe/glovebox-library/main/compose.yaml
+curl -fsSL -o .env https://raw.githubusercontent.com/lubaxe/glovebox-library/main/.env.example
 ```
 
 Edit `.env` and set `FOOTAGE_PATH` to your footage directory, then start:
@@ -204,7 +204,7 @@ Encrypted recordings (`EncryptedClips`) are intentionally hidden and never decry
 ## Build from Source & Tests
 
 ```bash
-git clone https://github.com/lubaxe/glovebox-archive.git && cd glovebox-archive
+git clone https://github.com/lubaxe/glovebox-library.git && cd glovebox-library
 cp .env.example .env   # set FOOTAGE_PATH
 docker compose -f compose.yaml -f compose.build.yaml up -d --build
 ```

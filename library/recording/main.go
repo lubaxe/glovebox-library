@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lubaxe/glovebox-archive/recording/internal/mp4fix"
-	"github.com/lubaxe/glovebox-archive/recording/internal/telemetry"
+	"github.com/lubaxe/glovebox-library/recording/internal/mp4fix"
+	"github.com/lubaxe/glovebox-library/recording/internal/telemetry"
 )
 
 type layoutKey struct {
