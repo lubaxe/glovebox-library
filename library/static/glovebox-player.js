@@ -121,6 +121,7 @@ const player = {
     this.lastCamThumbDraw = {};
     this.scrubRaf = null;
     this.hoverRaf = null;
+    this.prepareTimers = [];
     this.pointerScrubbing = false;
     this.scrubRelease = null;
     this.chromeHidden = false;
@@ -424,6 +425,7 @@ const player = {
     this.pause(false);
     this.stopFrameUpdates();
     const swap = this.prepared === i;
+    this.clearPrepareTimers();
     this.prepared = null;
     this.i = i;
     this.clockSecond = null;
@@ -548,6 +550,7 @@ const player = {
   stop() {
     clearTimeout(this.chromeTimer);
     clearTimeout(this.seekPlayTimer);
+    this.clearPrepareTimers();
     this.pendingPlay = false;
     this.detachScrubRelease();
     this.pointerScrubbing = false;
@@ -596,7 +599,7 @@ const player = {
         other.playbackRate = this.speed;
       }
     }
-    const lead = Math.min(45, Math.max(15, 12 * this.speed));
+    const lead = Math.min(48, Math.max(20, 14 * this.speed));
     if (v.duration - v.currentTime < lead) this.prepareNext();
     const pos = this.offsets[this.i] + v.currentTime;
     if (!this.scrubbing) {
@@ -612,17 +615,34 @@ const player = {
     else this.pause();
   },
 
+  clearPrepareTimers() {
+    for (const id of this.prepareTimers || []) clearTimeout(id);
+    this.prepareTimers = [];
+  },
+
   prepareNext() {
     const k = this.i + 1;
     if (this.prepared === k || k >= this.clips.length) return;
+    this.clearPrepareTimers();
     this.prepared = k;
     const clip = this.clips[k];
     const needed = new Set(this.neededCameras(clip));
+    // Stagger spare camera preloading one at a time so 6 simultaneous HTTP
+    // requests and VideoToolbox decoder allocations never cause a hiccup/skip
+    // when preloading starts.
+    const staggerMs = Math.max(350, Math.round(1200 / (this.speed || 1)));
+    let slot = 0;
     for (const cam of this.cams) {
       const v = this.spares[cam], file = clip.cameras[cam];
       if (needed.has(cam) && file) {
-        v.preload = 'auto';
-        v.src = mediaURL(file);
+        const delay = slot++ * staggerMs;
+        const start = () => {
+          if (this.prepared !== k || this.clips[k] !== clip || this.spares[cam] !== v) return;
+          v.preload = 'auto';
+          v.src = mediaURL(file);
+        };
+        if (delay === 0) start();
+        else this.prepareTimers.push(setTimeout(start, delay));
       } else {
         unload(v);
       }
@@ -664,6 +684,7 @@ const player = {
   },
 
   discardPrepared() {
+    this.clearPrepareTimers();
     this.prepared = null;
     for (const v of Object.values(this.spares)) unload(v);
   },
