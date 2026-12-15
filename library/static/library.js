@@ -349,7 +349,7 @@ function watchPlayerLoading() {
     function update() {
       const video = player.videos[camera];
       if (!video) return;
-      const loading = !!video.getAttribute('src') && !video.error && video.readyState < 2;
+      const loading = Boolean(video.getAttribute('src') || video.dataset?.hlsSrc) && !video.error && video.readyState < 2;
       box.classList.toggle('stream-error', !!video.error);
       label.textContent = video.error ? 'Camera file is incomplete or cannot be decoded.' : 'Loading ' + (CAMERA_NAMES[camera] || camera) + '…';
       const choice = $('#camera-rail').querySelector('[data-camera="' + camera + '"]');

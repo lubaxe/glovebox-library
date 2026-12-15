@@ -726,6 +726,12 @@ a.stat:hover .stat-head::after { transform: translateX(2px); color: var(--accent
   border-radius: inherit;
   background: linear-gradient(90deg, #3b82f6 0%, #60a5fa 100%);
 }
+.scrub-clip-range {
+  position: absolute; top: 0; bottom: 0; left: 0%; width: 0%;
+  background: rgba(245, 158, 11, .75);
+  border-left: 2px solid #fbbf24; border-right: 2px solid #fbbf24;
+  pointer-events: none; z-index: 1;
+}
 .scrub-ticks { position: absolute; inset: 0; pointer-events: none; }
 .scrub-tick {
   position: absolute; top: 0; bottom: 0; width: 1.5px;
@@ -877,6 +883,39 @@ a.stat:hover .stat-head::after { transform: translateX(2px); color: var(--accent
 .viewer-details .strip button.current {
   background: rgba(59, 130, 246, .26); border-color: #60a5fa; color: #fff;
 }
+
+/* Clip export popover */
+.viewer-clip-panel {
+  position: absolute; top: 68px; right: 16px; z-index: 11;
+  width: min(350px, calc(100% - 32px));
+  padding: 18px 20px; border-radius: 16px;
+  background: rgba(15, 19, 28, .94); backdrop-filter: blur(22px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, .14);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, .75);
+  color: #f3f6fb;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.clip-range-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.clip-bound {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px; border-radius: 10px;
+  background: rgba(255, 255, 255, .05); border: 1px solid rgba(255, 255, 255, .10);
+}
+.clip-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: #98a6bc; }
+.clip-mark-btn {
+  min-height: 30px; padding: 4px 8px; font-size: 11.5px;
+  background: rgba(255, 255, 255, .08); border-color: rgba(255, 255, 255, .14); color: #f3f6fb;
+}
+.clip-mark-btn:hover { background: rgba(96, 165, 250, .2); border-color: rgba(96, 165, 250, .5); }
+.clip-field { display: flex; flex-direction: column; gap: 6px; }
+.clip-field label { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: #98a6bc; }
+.clip-field select {
+  background: rgba(10, 12, 16, .8); color: #f3f6fb; border-color: rgba(255, 255, 255, .16);
+}
+.clip-field select option { color: #0f172a; background: #ffffff; }
+.clip-export-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.clip-export-status { margin: 0; font-size: 12px; color: #93c5fd; min-height: 16px; }
+.clip-export-status:empty { display: none; }
 
 /* ---------- mobile / responsive ---------- */
 

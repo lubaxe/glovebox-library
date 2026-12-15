@@ -23,8 +23,10 @@ from urllib.error import HTTPError, URLError
 from flask import Flask, Response, abort, jsonify, render_template, request, send_file, stream_with_context
 try:
     from playback_cache import ScrubCache, TelemetryWarmer, cached_telemetry
+    from hls_cache import HlsCache, export_clip, mp4_duration
 except ModuleNotFoundError:
     from library.playback_cache import ScrubCache, TelemetryWarmer, cached_telemetry
+    from library.hls_cache import HlsCache, export_clip, mp4_duration
 
 app = Flask(__name__, root_path=str(Path(__file__).resolve().parent))
 app.config['MAX_CONTENT_LENGTH'] = 16384
@@ -46,7 +48,9 @@ preview_lock = threading.Lock()
 preview_jobs = {}
 scrub_cache = ScrubCache()
 telemetry_warmer = TelemetryWarmer()
+hls_cache = HlsCache()
 _upstream_local = threading.local()
+CAMERA_NAME = re.compile(r'^[a-z0-9_]+$', re.I)
 
 
 def _recording_request(target_path, headers):
@@ -398,6 +402,7 @@ def videos(event_id):
         stat = path.stat()
         descriptors.append({'name': path.name, 'url': f'/media/{event_id}/{index}', 'snapshot': event_id,
                             'path': str(index), 'size': stat.st_size,
+                            'duration': round(mp4_duration(path), 3),
                             'revision': f'{stat.st_size}-{stat.st_mtime_ns}'})
     return jsonify(descriptors)
 
@@ -468,6 +473,141 @@ def scrub_image(event_id, index):
     response = send_file(image, conditional=True, mimetype='image/jpeg')
     response.headers['Cache-Control'] = 'private, max-age=31536000, immutable' if request.args.get('v') else 'private, no-cache'
     return response
+
+
+@app.get('/api/hls/<event_id>/<camera>/index.m3u8')
+def hls_playlist(event_id, camera):
+    if not CAMERA_NAME.fullmatch(camera):
+        abort(404)
+    event = find_event(event_id)
+    if event is None:
+        abort(404)
+    root = RETAINED if event['kept'] else SOURCES
+    entries = []
+    for index, path in enumerate(event['_videos']):
+        match = CLIP.fullmatch(path.name)
+        if not match or match[2] != camera:
+            continue
+        try:
+            resolved = inside(path, root)
+            stat = resolved.stat()
+        except (OSError, ValueError):
+            continue
+        dur = mp4_duration(resolved)
+        rev = f'{stat.st_size}-{stat.st_mtime_ns}'
+        entries.append((index, dur, rev))
+    if not entries:
+        abort(404)
+    target_duration = max(1, int(max(dur for _, dur, _ in entries)) + 1)
+    lines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        f'#EXT-X-TARGETDURATION:{target_duration}',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-PLAYLIST-TYPE:VOD',
+    ]
+    for pos, (index, dur, rev) in enumerate(entries):
+        if pos > 0:
+            lines.append('#EXT-X-DISCONTINUITY')
+        lines.append(f'#EXT-X-MAP:URI="/api/hls/{event_id}/{index}/init.mp4?v={rev}"')
+        lines.append(f'#EXTINF:{dur:.3f},')
+        lines.append(f'/api/hls/{event_id}/{index}/seg.m4s?v={rev}')
+    lines.append('#EXT-X-ENDLIST')
+    return Response('\n'.join(lines) + '\n', mimetype='application/vnd.apple.mpegurl',
+                    headers={'Cache-Control': 'private, no-cache'})
+
+
+@app.get('/api/hls/<event_id>/<int:index>/<any("init.mp4", "seg.m4s"):part>')
+def hls_segment(event_id, index, part):
+    path = recording_file(event_id, index)
+    try:
+        init_path, seg_path = hls_cache.ensure_segment(path, DATA / 'hls')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        abort(503)
+    target = init_path if part == 'init.mp4' else seg_path
+    mime = 'video/mp4' if part == 'init.mp4' else 'video/iso.segment'
+    response = send_file(target, conditional=True, mimetype=mime)
+    response.headers['Cache-Control'] = 'private, max-age=31536000, immutable' if request.args.get('v') else 'private, no-cache'
+    return response
+
+
+@app.get('/api/events/<event_id>/export')
+def export_event_clip(event_id):
+    event = find_event(event_id)
+    if event is None:
+        abort(404)
+    camera = request.args.get('camera', 'front')
+    if camera != 'grid' and not CAMERA_NAME.fullmatch(camera):
+        abort(400)
+    try:
+        start_sec = float(request.args.get('start', '0'))
+        end_sec = float(request.args.get('end', '30'))
+    except ValueError:
+        abort(400)
+    if not (start_sec >= 0 and end_sec > start_sec and end_sec - start_sec <= 600):
+        return jsonify(error='Clip length must be between 0.5 seconds and 10 minutes.'), 400
+    root = RETAINED if event['kept'] else SOURCES
+    minutes = {}
+    for path in event['_videos']:
+        match = CLIP.fullmatch(path.name)
+        if not match:
+            continue
+        try:
+            resolved = inside(path, root)
+        except (OSError, ValueError):
+            continue
+        minutes.setdefault(match[1], {})[match[2]] = resolved
+    segments = []
+    cursor = 0.0
+    for stamp in sorted(minutes):
+        cams = minutes[stamp]
+        if camera == 'grid':
+            sample = cams.get('front') or next(iter(cams.values()))
+            dur = mp4_duration(sample)
+            segments.append({'offset': cursor, 'duration': dur, 'cameras': cams})
+        elif camera in cams:
+            dur = mp4_duration(cams[camera])
+            segments.append({'offset': cursor, 'duration': dur, 'cameras': {camera: cams[camera]}})
+        else:
+            sample = cams.get('front') or next(iter(cams.values()))
+            dur = mp4_duration(sample)
+            segments.append({'offset': cursor, 'duration': dur, 'cameras': {}})
+        cursor += dur
+    if not segments:
+        abort(404)
+    export_dir = DATA / 'exports'
+    export_dir.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=export_dir, suffix='.mp4')
+    os.close(fd)
+    output_path = Path(temp_name)
+    try:
+        export_clip(segments, start_sec, end_sec, output_path, grid=(camera == 'grid'))
+    except ValueError as exc:
+        output_path.unlink(missing_ok=True)
+        return jsonify(error=str(exc)), 400
+    except (OSError, subprocess.SubprocessError):
+        output_path.unlink(missing_ok=True)
+        app.logger.exception('Clip export failed')
+        return jsonify(error='Could not export clip. Try a shorter range or another camera.'), 500
+    safe_date = re.sub(r'[^0-9A-Za-z_-]+', '-', event.get('date', 'clip'))
+    filename = f'glovebox-{safe_date}-{camera}-clip.mp4'
+    file_size = output_path.stat().st_size
+    def stream_and_cleanup():
+        try:
+            with output_path.open('rb') as handle:
+                while chunk := handle.read(256 * 1024):
+                    yield chunk
+        finally:
+            output_path.unlink(missing_ok=True)
+    return Response(
+        stream_with_context(stream_and_cleanup()),
+        mimetype='video/mp4',
+        headers={
+            'Content-Disposition': f'attachment; filename="{filename}"',
+            'Content-Length': str(file_size),
+            'Cache-Control': 'private, no-store',
+        }
+    )
 
 
 @app.get('/media/<event_id>/<int:index>')
@@ -596,7 +736,7 @@ def source():
     output = io.BytesIO()
     root = Path(__file__).parent
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for name in ['app.py', 'playback_cache.py', 'start.py', 'entrypoint.sh', 'Dockerfile', 'requirements.txt', 'LICENSE', 'NOTICE.md', 'VIEWER.md']:
+        for name in ['app.py', 'playback_cache.py', 'hls_cache.py', 'start.py', 'entrypoint.sh', 'Dockerfile', 'requirements.txt', 'LICENSE', 'NOTICE.md', 'VIEWER.md']:
             archive.write(root / name, name)
         for folder in ['static', 'templates', 'recording']:
             for path in (root / folder).rglob('*'):

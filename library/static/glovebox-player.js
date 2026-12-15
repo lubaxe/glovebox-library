@@ -122,6 +122,11 @@ const player = {
     this.scrubRaf = null;
     this.hoverRaf = null;
     this.prepareTimers = [];
+    this.hlsInstances = {};
+    this.hlsMode = false;
+    this.hlsInitialized = false;
+    this.clipIn = 0;
+    this.clipOut = 30;
     this.pointerScrubbing = false;
     this.scrubRelease = null;
     this.chromeHidden = false;
@@ -183,6 +188,11 @@ const player = {
     view.addEventListener('touchstart', wake, { passive: true });
 
     $('#viewer-hud-toggle')?.addEventListener('click', () => this.toggleHud());
+    $('#viewer-clip-toggle')?.addEventListener('click', () => this.toggleClipPanel());
+    $('#viewer-clip-close')?.addEventListener('click', () => this.toggleClipPanel(false));
+    $('#clip-set-in')?.addEventListener('click', () => this.setClipIn(this.position()));
+    $('#clip-set-out')?.addEventListener('click', () => this.setClipOut(this.position()));
+    $('#clip-download-btn')?.addEventListener('click', () => this.downloadClip());
     $('#viewer-info').addEventListener('click', () => this.toggleDetails());
     $('#viewer-details-close')?.addEventListener('click', () => this.toggleDetails(false));
     $('#hud-unit').addEventListener('click', () => {
@@ -212,9 +222,35 @@ const player = {
       for (const v of [...Object.values(this.videos), ...Object.values(this.spares)]) v.playbackRate = this.speed;
     });
 
-    const first = carTime(clips[0].start).getTime();
-    this.offsets = clips.map((c) => (carTime(c.start).getTime() - first) / 1000);
-    this.duration = this.offsets[this.offsets.length - 1] + 60;
+    const probe = this.videos[this.cams[0]];
+    const hasNativeHls = typeof probe?.canPlayType === 'function' && Boolean(probe.canPlayType('application/vnd.apple.mpegurl'));
+    const hasHlsJs = typeof window !== 'undefined' && typeof window.Hls === 'function' && window.Hls.isSupported();
+    const firstSnap = Object.values(clips[0]?.cameras || {})[0]?.snapshot;
+    const uniformCameras = clips.length > 0 && this.cams.every((cam) => {
+      const present = clips.filter((c) => Boolean(c.cameras[cam])).length;
+      return present === 0 || present === clips.length;
+    });
+    this.hlsMode = Boolean((hasNativeHls || hasHlsJs) && firstSnap && uniformCameras);
+    this.hlsNative = hasNativeHls;
+    this.hlsSnapshot = firstSnap || null;
+
+    if (this.hlsMode) {
+      let cursor = 0;
+      this.offsets = clips.map((c) => {
+        const startAt = cursor;
+        const sample = c.cameras.front || Object.values(c.cameras)[0];
+        const dur = (sample && Number.isFinite(sample.duration) && sample.duration > 0) ? sample.duration : 60;
+        cursor += dur;
+        return startAt;
+      });
+      this.duration = cursor;
+    } else {
+      const first = carTime(clips[0].start).getTime();
+      this.offsets = clips.map((c) => (carTime(c.start).getTime() - first) / 1000);
+      this.duration = this.offsets[this.offsets.length - 1] + 60;
+    }
+    this.clipIn = 0;
+    this.clipOut = Math.min(this.duration, 30);
     const totalEl = $('#clock-total');
     if (totalEl) totalEl.textContent = fmtDuration(this.duration);
 
@@ -329,13 +365,117 @@ const player = {
   scheduleChromeHide() {
     clearTimeout(this.chromeTimer);
     const detailsOpen = $('#viewer-details') && !$('#viewer-details').hidden;
-    if (!this.playing || this.scrubbing || detailsOpen) return;
+    const clipOpen = $('#viewer-clip-panel') && !$('#viewer-clip-panel').hidden;
+    if (!this.playing || this.scrubbing || detailsOpen || clipOpen) return;
     this.chromeTimer = setTimeout(() => {
-      const stillOpen = $('#viewer-details') && !$('#viewer-details').hidden;
+      const stillOpen = ($('#viewer-details') && !$('#viewer-details').hidden)
+        || ($('#viewer-clip-panel') && !$('#viewer-clip-panel').hidden);
       if (!this.playing || this.scrubbing || stillOpen) return;
       this.chromeHidden = true;
       this.view?.classList?.add('chrome-hidden');
     }, 2500);
+  },
+
+  toggleClipPanel(force) {
+    const panel = $('#viewer-clip-panel');
+    if (!panel) return;
+    const nextOpen = typeof force === 'boolean' ? force : panel.hidden;
+    panel.hidden = !nextOpen;
+    $('#viewer-clip-toggle')?.setAttribute('aria-expanded', String(nextOpen));
+    const rangeBar = $('#scrub-clip-range');
+    if (nextOpen) {
+      if ($('#viewer-details') && !$('#viewer-details').hidden) this.toggleDetails(false);
+      const pos = this.position();
+      this.clipIn = Math.max(0, pos - 15);
+      this.clipOut = Math.min(this.duration, Math.max(this.clipIn + 5, pos + 15));
+      if (this.clipOut - this.clipIn < 1 && this.duration > 1) {
+        this.clipIn = Math.max(0, this.duration - 15);
+        this.clipOut = this.duration;
+      }
+      const modeSel = $('#clip-camera-mode');
+      if (modeSel) modeSel.value = this.selectedCamera === 'grid' ? 'grid' : 'current';
+      const status = $('#clip-export-status');
+      if (status) status.textContent = '';
+      this.updateClipRangeUI();
+      if (rangeBar) rangeBar.hidden = false;
+      this.wakeChrome();
+    } else {
+      if (rangeBar) rangeBar.hidden = true;
+      this.scheduleChromeHide();
+    }
+  },
+
+  setClipIn(seconds) {
+    this.clipIn = Math.max(0, Math.min(seconds, Math.max(0, this.duration - 0.5)));
+    if (this.clipOut <= this.clipIn + 0.5) this.clipOut = Math.min(this.duration, this.clipIn + 15);
+    if (this.clipOut - this.clipIn > 600) this.clipOut = this.clipIn + 600;
+    this.updateClipRangeUI();
+  },
+
+  setClipOut(seconds) {
+    this.clipOut = Math.max(0.5, Math.min(seconds, this.duration));
+    if (this.clipIn >= this.clipOut - 0.5) this.clipIn = Math.max(0, this.clipOut - 15);
+    if (this.clipOut - this.clipIn > 600) this.clipIn = this.clipOut - 600;
+    this.updateClipRangeUI();
+  },
+
+  updateClipRangeUI() {
+    const inEl = $('#clip-in-time');
+    const outEl = $('#clip-out-time');
+    const durEl = $('#clip-duration-label');
+    const rangeBar = $('#scrub-clip-range');
+    if (inEl) inEl.textContent = fmtDuration(this.clipIn);
+    if (outEl) outEl.textContent = fmtDuration(this.clipOut);
+    const span = Math.max(0, this.clipOut - this.clipIn);
+    if (durEl) durEl.textContent = `${fmtDuration(span)} clip`;
+    if (rangeBar && this.duration > 0) {
+      const leftPct = (this.clipIn / this.duration) * 100;
+      const widthPct = Math.max(0.5, (span / this.duration) * 100);
+      rangeBar.style.left = leftPct.toFixed(2) + '%';
+      rangeBar.style.width = Math.min(100 - leftPct, widthPct).toFixed(2) + '%';
+    }
+  },
+
+  async downloadClip() {
+    const btn = $('#clip-download-btn');
+    const status = $('#clip-export-status');
+    const modeSel = $('#clip-camera-mode');
+    const eventId = this.hlsSnapshot || Object.values(this.clips[0]?.cameras || {})[0]?.snapshot;
+    if (!eventId) return;
+    const mode = modeSel?.value === 'grid' ? 'grid' : (this.selectedCamera === 'grid' ? 'front' : this.selectedCamera);
+    const start = Math.max(0, this.clipIn);
+    const end = Math.min(this.duration, this.clipOut);
+    if (end - start < 0.5) {
+      if (status) status.textContent = 'Select at least 0.5 seconds.';
+      return;
+    }
+    const url = `/api/events/${encodeURIComponent(eventId)}/export?start=${start.toFixed(3)}&end=${end.toFixed(3)}&camera=${encodeURIComponent(mode)}`;
+    if (btn) btn.disabled = true;
+    if (status) status.textContent = mode === 'grid' ? 'Rendering 6-camera grid MP4…' : 'Preparing lossless MP4 clip…';
+    try {
+      const response = await fetch(url);
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw Error(err.error || `Export failed (${response.status})`);
+      }
+      const blob = await response.blob();
+      const cd = response.headers.get('Content-Disposition') || '';
+      const nameMatch = cd.match(/filename="([^"]+)"/);
+      const filename = nameMatch ? nameMatch[1] : `glovebox-${mode}-clip.mp4`;
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objectUrl;
+      a.download = filename;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+      if (status) status.textContent = `Downloaded ${filename}`;
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Export failed';
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   },
 
   toggleHud() {
@@ -419,7 +559,91 @@ const player = {
     }
   },
 
+  hlsURL(cam) {
+    if (!this.hlsSnapshot) return null;
+    return `/api/hls/${encodeURIComponent(this.hlsSnapshot)}/${encodeURIComponent(cam)}/index.m3u8`;
+  },
+
+  attachHls(cam, video, seekTo = null, autoplay = false) {
+    this.detachHls(cam);
+    const url = this.hlsURL(cam);
+    if (!url) return;
+    video.preload = 'auto';
+    video.playbackRate = this.speed;
+    video.dataset.hlsSrc = url;
+    const onReady = () => {
+      video.playbackRate = this.speed;
+      if (seekTo !== null && Number.isFinite(seekTo) && Math.abs(video.currentTime - seekTo) > 0.15) {
+        video.currentTime = seekTo;
+      }
+      if (autoplay && this.playing && this.neededCameras().includes(cam)) {
+        video.play().catch(() => {});
+      }
+    };
+    if (this.hlsNative) {
+      video.src = url;
+      if (video.readyState >= 1) onReady();
+      else video.addEventListener('loadedmetadata', onReady, { once: true });
+    } else if (typeof window !== 'undefined' && typeof window.Hls === 'function' && window.Hls.isSupported()) {
+      const hls = new window.Hls({
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 15,
+        enableWorker: true,
+      });
+      this.hlsInstances[cam] = hls;
+      hls.loadSource(url);
+      hls.attachMedia(video);
+      hls.on(window.Hls.Events.MANIFEST_PARSED, onReady);
+      hls.on(window.Hls.Events.ERROR, (_evt, data) => {
+        if (!data?.fatal) return;
+        if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+        else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+      });
+    }
+  },
+
+  detachHls(cam) {
+    const hls = this.hlsInstances?.[cam];
+    if (hls) {
+      try { hls.destroy(); } catch {}
+      delete this.hlsInstances[cam];
+    }
+    const v = this.videos?.[cam];
+    if (v) delete v.dataset.hlsSrc;
+  },
+
+  detachAllHls() {
+    for (const cam of Object.keys(this.hlsInstances || {})) this.detachHls(cam);
+    this.hlsInstances = {};
+    this.hlsInitialized = false;
+  },
+
+  syncMinuteIndex(index) {
+    if (index === this.i || index < 0 || index >= this.clips.length) return;
+    this.i = index;
+    const clip = this.clips[index];
+    for (const [k, b] of [...($('#clip-strip')?.children || [])].entries()) b.classList.toggle('current', k === index);
+    const downloads = $('#downloads');
+    if (downloads) {
+      downloads.replaceChildren(...this.cams.filter((c) => clip.cameras[c]).map((c) =>
+        el('a', { href: mediaURL(clip.cameras[c], true) }, icon('download'), CAMERA_NAMES[c] || c)),
+        this.zipURL ? el('a', { href: this.zipURL, download: '' }, icon('download'), `Everything (${gb(clipBytes(this.clips))} zip)`) : '');
+    }
+    this.updateCameraDownload();
+    this.loadTelemetry(clip);
+    if (this.clips[index + 1]) this.prefetchTelemetry(this.clips[index + 1]);
+    if ($('#prev')) $('#prev').disabled = index === 0;
+    if ($('#next')) $('#next').disabled = index + 1 >= this.clips.length;
+  },
+
   load(i, autoplay, keepPreview = false) {
+    if (this.hlsMode && this.hlsInitialized) {
+      const target = this.offsets[i] || 0;
+      this.seek(target);
+      if (autoplay && !this.playing) this.play();
+      return;
+    }
     this.cancelSeek();
     if (!keepPreview) this.clearScrubPreview();
     this.pause(false);
@@ -433,46 +657,61 @@ const player = {
     const clip = this.clips[i];
     const needed = new Set(this.neededCameras(clip));
     this.master = null;
-    for (const cam of this.cams) {
-      const old = this.videos[cam];
-      const box = old.parentElement;
-      const file = clip.cameras[cam];
-      const want = needed.has(cam) && file;
-      if (swap && want && this.spares[cam].getAttribute('src')) {
-        const next = this.spares[cam];
-        next.classList.remove('spare', 'swapping-out');
-        old.pause();
-        // Keep the old last frame visible underneath until the new minute has
-        // actually decoded its first frame so minute transitions never flash black.
-        old.classList.remove('spare');
-        old.classList.add('swapping-out');
-        next.playbackRate = this.speed;
-        this.videos[cam] = next;
-        this.spares[cam] = old;
-        const retireOld = () => {
-          if (this.spares[cam] !== old) return;
-          old.classList.remove('swapping-out');
-          old.classList.add('spare');
-          unload(old);
-        };
-        if (next.readyState >= 2) {
-          retireOld();
-        } else {
-          const timer = setTimeout(retireOld, 1500);
-          const done = () => { clearTimeout(timer); retireOld(); };
-          next.addEventListener('loadeddata', done, { once: true });
-          next.addEventListener('playing', done, { once: true });
-        }
-      } else {
-        old.pause();
-        old.classList.remove('swapping-out');
-        if (want) old.src = mediaURL(file);
-        else unload(old);
-        this.spares[cam].classList.remove('swapping-out');
-        this.spares[cam].classList.add('spare');
+    if (this.hlsMode) {
+      this.hlsInitialized = true;
+      const startSec = this.offsets[i] || 0;
+      for (const cam of this.cams) {
+        const v = this.videos[cam];
+        const box = v.parentElement;
+        const file = clip.cameras[cam];
+        const want = needed.has(cam) && file;
+        if (want) this.attachHls(cam, v, startSec > 0 ? startSec : null, autoplay);
+        else { this.detachHls(cam); unload(v); }
         unload(this.spares[cam]);
+        box.classList.toggle('missing', !file);
       }
-      box.classList.toggle('missing', !file);
+    } else {
+      for (const cam of this.cams) {
+        const old = this.videos[cam];
+        const box = old.parentElement;
+        const file = clip.cameras[cam];
+        const want = needed.has(cam) && file;
+        if (swap && want && this.spares[cam].getAttribute('src')) {
+          const next = this.spares[cam];
+          next.classList.remove('spare', 'swapping-out');
+          old.pause();
+          // Keep the old last frame visible underneath until the new minute has
+          // actually decoded its first frame so minute transitions never flash black.
+          old.classList.remove('spare');
+          old.classList.add('swapping-out');
+          next.playbackRate = this.speed;
+          this.videos[cam] = next;
+          this.spares[cam] = old;
+          const retireOld = () => {
+            if (this.spares[cam] !== old) return;
+            old.classList.remove('swapping-out');
+            old.classList.add('spare');
+            unload(old);
+          };
+          if (next.readyState >= 2) {
+            retireOld();
+          } else {
+            const timer = setTimeout(retireOld, 1500);
+            const done = () => { clearTimeout(timer); retireOld(); };
+            next.addEventListener('loadeddata', done, { once: true });
+            next.addEventListener('playing', done, { once: true });
+          }
+        } else {
+          old.pause();
+          old.classList.remove('swapping-out');
+          if (want) old.src = mediaURL(file);
+          else unload(old);
+          this.spares[cam].classList.remove('swapping-out');
+          this.spares[cam].classList.add('spare');
+          unload(this.spares[cam]);
+        }
+        box.classList.toggle('missing', !file);
+      }
     }
     this.pickMaster();
     for (const [k, b] of [...$('#clip-strip').children].entries()) b.classList.toggle('current', k === i);
@@ -507,7 +746,7 @@ const player = {
 
   active() {
     const needed = this.neededCameras();
-    const loaded = needed.map((c) => this.videos[c]).filter((v) => v?.getAttribute('src'));
+    const loaded = needed.map((c) => this.videos[c]).filter((v) => v && (v.getAttribute('src') || v.dataset?.hlsSrc));
     const main = this.videos[this.selectedCamera];
     return loaded.includes(main) ? [main, ...loaded.filter((v) => v !== main)] : loaded;
   },
@@ -551,6 +790,7 @@ const player = {
     clearTimeout(this.chromeTimer);
     clearTimeout(this.seekPlayTimer);
     this.clearPrepareTimers();
+    this.detachAllHls();
     this.pendingPlay = false;
     this.detachScrubRelease();
     this.pointerScrubbing = false;
@@ -599,6 +839,19 @@ const player = {
         other.playbackRate = this.speed;
       }
     }
+    if (this.hlsMode) {
+      const pos = v.currentTime;
+      const loc = window.GloveboxScrub.locate(this.offsets, this.duration, pos);
+      if (loc && loc.index !== this.i) this.syncMinuteIndex(loc.index);
+      if (!this.scrubbing) {
+        $('#scrub').value = pos;
+        this.updateScrubVisual(pos);
+      }
+      if (!this.frameVideo || performance.now() - (this.lastFrameAt || 0) > 500) {
+        this.updateClock(loc ? loc.offset : 0, loc ? loc.index : this.i);
+      }
+      return;
+    }
     const lead = Math.min(48, Math.max(20, 14 * this.speed));
     if (v.duration - v.currentTime < lead) this.prepareNext();
     const pos = this.offsets[this.i] + v.currentTime;
@@ -611,6 +864,7 @@ const player = {
 
   onEnded(v) {
     if (v !== this.master || this.scrubbing || this.seekTarget !== null) return;
+    if (this.hlsMode) { this.pause(); return; }
     if (this.i + 1 < this.clips.length) this.load(this.i + 1, true);
     else this.pause();
   },
@@ -690,6 +944,9 @@ const player = {
   },
 
   position() {
+    if (this.hlsMode) {
+      return (this.scrubbing ? this.scrubPosition : null) ?? this.seekTarget ?? (this.master?.currentTime || 0);
+    }
     return (this.scrubbing ? this.scrubPosition : null) ?? this.seekTarget ?? ((this.offsets?.[this.i] || 0) + (this.master?.currentTime || 0));
   },
 
@@ -782,7 +1039,12 @@ const player = {
     if (canvas && !this.scrubbing) canvas.hidden = true;
     if (video === this.master) {
       this.seekTarget = null;
-      this.updateClock(video.currentTime);
+      if (this.hlsMode) {
+        const loc = window.GloveboxScrub.locate(this.offsets, this.duration, video.currentTime);
+        this.updateClock(loc ? loc.offset : 0, loc ? loc.index : this.i);
+      } else {
+        this.updateClock(video.currentTime);
+      }
     }
     if (!this.previewTargets.size && !this.scrubbing) {
       this.setScrubStatus('');
@@ -914,33 +1176,43 @@ const player = {
     let k = 0;
     while (k + 1 < this.clips.length && this.offsets[k + 1] <= seconds) k++;
     const playing = this.playing;
-    if (k !== this.i) this.load(k, false, true);
+    if (this.hlsMode) {
+      this.syncMinuteIndex(k);
+    } else if (k !== this.i) {
+      this.load(k, false, true);
+    }
     this.seekTarget = seconds;
     const offset = seconds - this.offsets[k];
+    const mediaTarget = this.hlsMode ? seconds : offset;
     $('#scrub').value = seconds;
     this.updateScrubVisual(seconds);
-    this.updateClock(offset);
+    this.updateClock(offset, k);
     const videos = this.active();
     this.previewTargets ||= new Map();
     for (const video of videos) {
       const camera = this.cams.find(camera => this.videos[camera] === video);
-      this.previewTargets.set(video, { camera, offset });
+      this.previewTargets.set(video, { camera, offset: mediaTarget });
     }
     for (const camera of this.cams) {
       if (!this.clips[k].cameras[camera] && this.scrubCanvases?.[camera]) this.scrubCanvases[camera].hidden = true;
     }
     for (const video of videos) {
       const apply = () => {
-        const end = Number.isFinite(video.duration) ? Math.max(0, video.duration - 0.1) : offset;
-        const target = Math.min(offset, end);
+        const end = Number.isFinite(video.duration) ? Math.max(0, video.duration - 0.1) : mediaTarget;
+        const target = Math.min(mediaTarget, end);
         this.previewTargets.get(video).offset = target;
         if (video === this.master) {
-          this.seekTarget = this.offsets[k] + target;
+          this.seekTarget = this.hlsMode ? target : (this.offsets[k] + target);
           if (!this.scrubbing) {
             $('#scrub').value = this.seekTarget;
             this.updateScrubVisual(this.seekTarget);
           }
-          this.updateClock(target);
+          if (this.hlsMode) {
+            const loc = window.GloveboxScrub.locate(this.offsets, this.duration, target);
+            this.updateClock(loc ? loc.offset : 0, loc ? loc.index : k);
+          } else {
+            this.updateClock(target);
+          }
         }
         video.currentTime = target;
         this.finishCameraSeek(video);
@@ -985,8 +1257,15 @@ const player = {
       if (this.frameVideo !== video || !this.clips.length) return;
       this.lastFrameAt = performance.now();
       if (!this.scrubbing && this.seekTarget === null) {
-        this.updateClock(frame.mediaTime);
-        this.updateScrubVisual((this.offsets[this.i] || 0) + frame.mediaTime);
+        if (this.hlsMode) {
+          const loc = window.GloveboxScrub.locate(this.offsets, this.duration, frame.mediaTime);
+          if (loc && loc.index !== this.i) this.syncMinuteIndex(loc.index);
+          this.updateClock(loc ? loc.offset : 0, loc ? loc.index : this.i);
+          this.updateScrubVisual(frame.mediaTime);
+        } else {
+          this.updateClock(frame.mediaTime);
+          this.updateScrubVisual((this.offsets[this.i] || 0) + frame.mediaTime);
+        }
       }
       this.frameRequest = video.requestVideoFrameCallback(draw);
     };
@@ -1045,7 +1324,10 @@ const player = {
       const file = this.clips[this.i]?.cameras?.[cam];
       const sheet = file && this.previewCache?.read(file);
       if (sheet) {
-        const crop = window.GloveboxScrub.frame(sheet, this.master?.currentTime || 0);
+        const localOffset = this.hlsMode
+          ? Math.max(0, (this.master?.currentTime || 0) - (this.offsets[this.i] || 0))
+          : (this.master?.currentTime || 0);
+        const crop = window.GloveboxScrub.frame(sheet, localOffset);
         if (crop) {
           context.drawImage(sheet.image, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height);
           if (grid && tile) grid.drawImage(sheet.image, crop.x, crop.y, crop.width, crop.height, ...tile);
@@ -1215,7 +1497,13 @@ const player = {
       const v = this.videos[cam];
       const file = clip?.cameras?.[cam];
       if (needed.has(cam) && file) {
-        if (!v.getAttribute('src')) {
+        if (this.hlsMode) {
+          if (!v.dataset?.hlsSrc) {
+            this.attachHls(cam, v, at, this.playing);
+          } else if (Math.abs(v.currentTime - at) > 0.25) {
+            v.currentTime = at;
+          }
+        } else if (!v.getAttribute('src')) {
           v.preload = 'auto';
           v.src = mediaURL(file);
           v.playbackRate = this.speed;
@@ -1229,6 +1517,7 @@ const player = {
           v.currentTime = at;
         }
       } else {
+        this.detachHls(cam);
         unload(v);
       }
     }
@@ -1246,7 +1535,8 @@ document.addEventListener('keydown', (e) => {
   player.wakeChrome();
   const key = e.key.toLowerCase();
   if (e.key === 'Escape' && !document.fullscreenElement) {
-    if ($('#viewer-details') && !$('#viewer-details').hidden) player.toggleDetails(false);
+    if ($('#viewer-clip-panel') && !$('#viewer-clip-panel').hidden) player.toggleClipPanel(false);
+    else if ($('#viewer-details') && !$('#viewer-details').hidden) player.toggleDetails(false);
     else location.hash = $('#back').getAttribute('href');
     return;
   }
@@ -1265,5 +1555,6 @@ document.addEventListener('keydown', (e) => {
   }
   if (key === 'f') { player.toggleFullscreen(); return; }
   if (key === 'i') { player.toggleDetails(); return; }
+  if (key === 'c') { player.toggleClipPanel(); return; }
   if (key === 'h') { player.toggleHud(); return; }
 });
