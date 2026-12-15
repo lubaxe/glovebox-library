@@ -162,21 +162,6 @@ const player = {
         this.drawThumbnails(true);
       });
       v.addEventListener('error', () => this.recover(cam, v));
-      if (v.requestVideoFrameCallback) {
-        const frame = () => {
-          if (this.videos[cam] === v) {
-            const now = performance.now();
-            this.lastFrameThumbnail = now;
-            if (!this.chromeHidden && !this.scrubbing && !document.hidden
-                && now - (this.lastCamThumbDraw?.[cam] || 0) >= 250) {
-              this.lastCamThumbDraw[cam] = now;
-              this.drawThumbnail(cam);
-            }
-          }
-          v.requestVideoFrameCallback(frame);
-        };
-        v.requestVideoFrameCallback(frame);
-      }
       return v;
     };
 
@@ -606,7 +591,8 @@ const player = {
         other.playbackRate = this.speed;
       }
     }
-    if (v.duration - v.currentTime < 20) this.prepareNext();
+    const lead = this.selectedCamera === 'grid' ? 8 : 20;
+    if (v.duration - v.currentTime < lead) this.prepareNext();
     const pos = this.offsets[this.i] + v.currentTime;
     if (!this.scrubbing) {
       $('#scrub').value = pos;
@@ -627,10 +613,13 @@ const player = {
     this.prepared = k;
     const clip = this.clips[k];
     const needed = new Set(this.neededCameras(clip));
+    // In 6-camera grid mode, avoid allocating 6 extra VideoToolbox/hardware
+    // decode sessions (12 total) while 6 cameras are actively playing.
+    const sparePreload = this.selectedCamera === 'grid' ? 'metadata' : 'auto';
     for (const cam of this.cams) {
       const v = this.spares[cam], file = clip.cameras[cam];
       if (needed.has(cam) && file) {
-        v.preload = 'auto';
+        v.preload = sparePreload;
         v.src = mediaURL(file);
       } else {
         unload(v);
@@ -989,7 +978,7 @@ const player = {
   drawThumbnails(force = false) {
     if (!force && (this.chromeHidden || this.scrubbing || document.hidden)) return;
     const now = performance.now();
-    if (!force && (now - (this.lastFrameThumbnail || 0) < 500 || now - this.lastThumbnailDraw < 100)) return;
+    if (!force && now - this.lastThumbnailDraw < 1000) return;
     this.lastThumbnailDraw = now;
     for (const cam of this.cams) this.drawThumbnail(cam);
   },
@@ -1004,11 +993,9 @@ const player = {
     const columns = Math.min(3, this.cams.length), rows = Math.ceil(this.cams.length / columns);
     const tile = mosaic ? [index % columns * mosaic.width / columns, Math.floor(index / columns) * mosaic.height / rows, mosaic.width / columns, mosaic.height / rows] : null;
     try {
-      if (video && video.readyState >= 2 && video.getAttribute('src')) {
-        context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        if (grid && tile) grid.drawImage(video, ...tile);
-        return;
-      }
+      // Prefer the cached scrub sprite so we never trigger GPU IOSurface
+      // readbacks (drawImage(video)) on actively playing hardware-decoded
+      // <video> elements, which causes black-frame flicker on Safari macOS.
       const file = this.clips[this.i]?.cameras?.[cam];
       const sheet = file && this.previewCache?.read(file);
       if (sheet) {
@@ -1019,6 +1006,12 @@ const player = {
           return;
         }
       }
+      if (!this.playing && video && video.readyState >= 2 && video.getAttribute('src')) {
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        if (grid && tile) grid.drawImage(video, ...tile);
+        return;
+      }
+      if (this.playing) return;
       throw Error('no frame');
     } catch {
       context.clearRect(0, 0, canvas.width, canvas.height);
