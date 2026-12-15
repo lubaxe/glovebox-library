@@ -421,7 +421,7 @@ const player = {
   load(i, autoplay, keepPreview = false) {
     this.cancelSeek();
     if (!keepPreview) this.clearScrubPreview();
-    this.pause();
+    this.pause(false);
     this.stopFrameUpdates();
     const swap = this.prepared === i;
     this.prepared = null;
@@ -486,8 +486,8 @@ const player = {
     this.watchCameras();
     $('#prev').disabled = i === 0;
     $('#next').disabled = i + 1 >= this.clips.length;
-    this.warmPlayback();
     if (autoplay) this.play();
+    this.warmPlayback();
   },
 
   setPlayIcon(name) {
@@ -535,11 +535,12 @@ const player = {
     }
   },
 
-  pause() {
+  pause(warm = true) {
     this.playing = false;
     this.setPlayIcon('play');
     this.wakeChrome();
     for (const v of Object.values(this.videos)) v.pause();
+    if (warm) this.warmPlayback();
   },
 
   stop() {
@@ -821,13 +822,19 @@ const player = {
 
   warmPlayback() {
     if (!this.previewCache || !this.clips.length) return;
+    // In 6-camera grid playback, keep all 6 browser HTTP/1.1 connections
+    // dedicated to the 6 video streams instead of competing with background
+    // scrub/telemetry prefetches. Warming resumes automatically on pause/scrub.
+    if (this.playing && this.selectedCamera === 'grid') return;
     const cache = this.previewCache;
-    const ordered = [...this.clips.slice(this.i), ...this.clips.slice(0, this.i).reverse()].slice(0, 256);
     const camera = this.selectedCamera === 'grid' ? 'front' : this.selectedCamera;
-    for (const clip of ordered) {
+    const windowIndices = [this.i, this.i + 1, this.i - 1, this.i + 2]
+      .filter((idx, pos, arr) => idx >= 0 && idx < this.clips.length && arr.indexOf(idx) === pos);
+    for (const idx of windowIndices) {
+      const clip = this.clips[idx];
       const file = clip.cameras[camera] || (this.selectedCamera === 'grid' ? Object.values(clip.cameras)[0] : null);
-      if (file) cache.prepare(file);
-      this.prefetchTelemetry(clip);
+      if (file) cache.request(file, idx === this.i);
+      if (idx === this.i || idx === this.i + 1) this.prefetchTelemetry(clip);
     }
     const current = this.clips[this.i];
     const files = this.selectedCamera === 'grid' ? Object.values(current.cameras) : [current.cameras[camera]].filter(Boolean);
@@ -837,13 +844,6 @@ const player = {
         if (cache !== this.previewCache || this.scrubbing || this.previewTargets?.size || this.clips[this.i] !== current) return;
         this.setScrubStatus(result ? '' : 'Scrub preview unavailable for this minute');
       });
-    }
-    const nearby = [this.i + 1, this.i - 1, this.i + 2, this.i + 3, this.i + 4]
-      .filter(idx => idx >= 0 && idx < this.clips.length);
-    for (const idx of nearby) {
-      const clip = this.clips[idx];
-      const file = clip?.cameras[camera] || (this.selectedCamera === 'grid' && clip ? Object.values(clip.cameras)[0] : null);
-      if (file) cache.request(file);
     }
     // In single-camera view, warm the current minute's sprites for inactive cameras
     // so the camera rail shows real previews without decoding 5 hidden video streams.

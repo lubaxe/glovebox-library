@@ -83,10 +83,10 @@ func env(name, fallback string) string {
 }
 
 // rangeChunk bounds the answer to an open-ended range request ("bytes=N-").
-// Browsers ask for the rest as they need it, so a grid of six cameras plus
-// the next minute buffering behind it share the browser's six connections
-// per host, instead of each video holding one for its whole file.
-const rangeChunk = 8 << 20
+// 24 MB covers ~20s of a 77 MB HW4 front clip and ~35s of a 39 MB side/rear
+// clip, cutting Range re-request pauses by 3x while still letting 6 cameras
+// share HTTP/1.1's 6-connection-per-host pool.
+const rangeChunk = 24 << 20
 
 func capRange(r *http.Request, size int64) {
 	h := r.Header.Get("Range")
