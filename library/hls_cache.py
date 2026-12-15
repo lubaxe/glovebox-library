@@ -415,6 +415,7 @@ def _build_hud_track(width, duration, samples, start_dt, cam_label, unit, output
             frame = _render_hud_frame(width, HUD_HEIGHT, sample, clock_text, cam_label, unit, fonts)
             proc.stdin.write(frame.tobytes())
         proc.stdin.close()
+        proc.stdin = None
         _, err = proc.communicate(timeout=120)
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, 'ffmpeg', stderr=err)
