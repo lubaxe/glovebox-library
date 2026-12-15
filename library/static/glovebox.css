@@ -105,7 +105,7 @@ code { font-family: var(--mono); font-size: .92em; }
 
 button, select, input, textarea { font: inherit; color: var(--text); }
 
-button, .btn {
+button, .btn, .icon-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   min-height: 40px; padding: 8px 16px;
   border-radius: var(--radius-sm);
@@ -115,11 +115,11 @@ button, .btn {
   font-size: 13.5px; font-weight: 600;
   transition: background .15s ease, border-color .15s ease, box-shadow .15s ease, transform .08s ease;
 }
-button:hover, .btn:hover {
+button:hover, .btn:hover, .icon-btn:hover {
   border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
   background: var(--surface-2);
 }
-button:active, .btn:active { transform: translateY(1px); }
+button:active, .btn:active, .icon-btn:active { transform: translateY(1px); }
 button:disabled { opacity: .45; cursor: default; transform: none; }
 button:disabled:hover { border-color: var(--border); background: var(--surface); }
 
@@ -137,6 +137,7 @@ button:disabled:hover { border-color: var(--border); background: var(--surface);
 .btn-quiet:hover { background: var(--surface-2); color: var(--text); border-color: var(--line); }
 
 .icon-btn {
+  flex: none;
   width: 38px; height: 38px; min-height: 38px; padding: 0;
   border-radius: var(--radius-sm);
 }
@@ -525,6 +526,25 @@ a.stat:hover .stat-head::after { transform: translateX(2px); color: var(--accent
   grid-template-columns: repeat(var(--camera-columns, 3), minmax(0, 1fr));
   grid-template-rows: repeat(var(--camera-rows, 2), minmax(0, 1fr));
   gap: 2px; background: #040609;
+}
+/* In 6-camera grid view, dock the scrubbing bar below the grid so it never covers the bottom cameras */
+.cinema-viewer.is-grid .viewer-stage {
+  display: flex; flex-direction: column;
+}
+.cinema-viewer.is-grid .cams.viewer-grid {
+  position: relative; inset: auto; flex: 1; min-height: 0;
+}
+.cinema-viewer.is-grid .viewer-dock {
+  position: relative; inset: auto; flex: none;
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+  background: #080b10;
+  border-top: 1px solid rgba(255, 255, 255, .08);
+}
+.cinema-viewer.is-grid.chrome-hidden .viewer-dock {
+  opacity: 1; transform: none; pointer-events: auto;
+}
+.cinema-viewer.is-grid .camera-choice {
+  flex-basis: 94px; height: 52px;
 }
 .cinema-viewer .cam {
   position: relative; min-height: 0; min-width: 0; overflow: hidden;

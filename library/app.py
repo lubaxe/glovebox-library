@@ -3,6 +3,7 @@ import hashlib
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import io
 import json
 import os
@@ -45,6 +46,38 @@ preview_lock = threading.Lock()
 preview_jobs = {}
 scrub_cache = ScrubCache()
 telemetry_warmer = TelemetryWarmer()
+_upstream_local = threading.local()
+
+
+def _recording_request(target_path, headers):
+    """Send a keep-alive HTTP GET to RECORDING_SERVER, reconnecting once on stale sockets."""
+    parsed = urlsplit(RECORDING_SERVER)
+    host = parsed.hostname or '127.0.0.1'
+    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+    req_headers = {'Connection': 'keep-alive', **headers}
+    for attempt in range(2):
+        conn = getattr(_upstream_local, 'conn', None)
+        if conn is None or getattr(_upstream_local, 'target', None) != (parsed.scheme, host, port):
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            conn = conn_cls(host, port, timeout=30)
+            _upstream_local.conn = conn
+            _upstream_local.target = (parsed.scheme, host, port)
+        try:
+            conn.request('GET', target_path, headers=req_headers)
+            return conn, conn.getresponse()
+        except (OSError, http.client.HTTPException):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            _upstream_local.conn = None
+            if attempt == 1:
+                raise
 
 
 @contextmanager
@@ -419,7 +452,8 @@ def scrub(event_id, index):
         state = {'state': 'unavailable'}
     if state['state'] == 'ready':
         state = dict(state, url=f'/api/scrub/{event_id}/{index}/image')
-    return jsonify(state), 202 if state['state'] in {'queued', 'loading'} else 200, {'Cache-Control': 'private, no-cache'}
+    cache_control = 'private, max-age=3600' if state['state'] == 'ready' and request.args.get('v') else 'private, no-cache'
+    return jsonify(state), 202 if state['state'] in {'queued', 'loading'} else 200, {'Cache-Control': cache_control}
 
 
 @app.get('/api/scrub/<event_id>/<int:index>/image')
@@ -432,7 +466,7 @@ def scrub_image(event_id, index):
     if image is None:
         abort(404)
     response = send_file(image, conditional=True, mimetype='image/jpeg')
-    response.headers['Cache-Control'] = 'private, no-cache'
+    response.headers['Cache-Control'] = 'private, max-age=31536000, immutable' if request.args.get('v') else 'private, no-cache'
     return response
 
 
@@ -442,21 +476,34 @@ def media(event_id, index):
     if request.args.get('download') == '1' or not RECORDING_SERVER:
         return send_file(path, conditional=True, as_attachment=request.args.get('download') == '1')
     headers = {key: request.headers[key] for key in ['Range', 'If-Range'] if key in request.headers}
+    target_path = '/media?' + urlencode({'path': str(path)})
     try:
-        upstream = urlopen(Request(RECORDING_SERVER + '/media?' + urlencode({'path': str(path)}), headers=headers), timeout=30)
-    except HTTPError as exc:
-        return Response(exc.read(), status=exc.code, headers={key: value for key, value in exc.headers.items() if key.lower() in {'content-range', 'accept-ranges', 'content-type'}})
-    except (OSError, URLError):
+        conn, upstream = _recording_request(target_path, headers)
+    except (OSError, http.client.HTTPException):
         abort(503)
-    def chunks():
-        try:
-            while block := upstream.read(1024 * 1024):
-                yield block
-        finally:
-            upstream.close()
+    if upstream.status >= 400:
+        body = upstream.read()
+        resp_headers = {key: value for key, value in upstream.getheaders() if key.lower() in {'content-range', 'accept-ranges', 'content-type'}}
+        return Response(body, status=upstream.status, headers=resp_headers)
+    status = upstream.status
     allowed = {'content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'cache-control'}
-    return Response(stream_with_context(chunks()), status=upstream.status,
-                    headers={key: value for key, value in upstream.headers.items() if key.lower() in allowed})
+    resp_headers = {key: value for key, value in upstream.getheaders() if key.lower() in allowed}
+    def chunks():
+        completed = False
+        try:
+            while block := upstream.read(256 * 1024):
+                yield block
+            completed = True
+        finally:
+            if not completed:
+                # Client aborted mid-stream: close socket so unread bytes don't corrupt keep-alive.
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if getattr(_upstream_local, 'conn', None) is conn:
+                    _upstream_local.conn = None
+    return Response(stream_with_context(chunks()), status=status, headers=resp_headers)
 
 
 def preview_file(event, regenerate=False):

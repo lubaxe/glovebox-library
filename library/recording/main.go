@@ -2,6 +2,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,11 +12,63 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lubaxe/glovebox-archive/recording/internal/mp4fix"
 	"github.com/lubaxe/glovebox-archive/recording/internal/telemetry"
 )
+
+type layoutKey struct {
+	path  string
+	size  int64
+	mtime int64
+}
+
+type layoutEntry struct {
+	key    layoutKey
+	layout *mp4fix.Layout
+}
+
+type layoutCache struct {
+	mu      sync.Mutex
+	max     int
+	entries map[layoutKey]*list.Element
+	order   *list.List
+}
+
+func newLayoutCache(max int) *layoutCache {
+	return &layoutCache{max: max, entries: make(map[layoutKey]*list.Element, max), order: list.New()}
+}
+
+func (c *layoutCache) get(key layoutKey) *mp4fix.Layout {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		c.order.MoveToFront(elem)
+		return elem.Value.(*layoutEntry).layout
+	}
+	return nil
+}
+
+func (c *layoutCache) put(key layoutKey, layout *mp4fix.Layout) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		c.order.MoveToFront(elem)
+		elem.Value.(*layoutEntry).layout = layout
+		return
+	}
+	elem := c.order.PushFront(&layoutEntry{key: key, layout: layout})
+	c.entries[key] = elem
+	for c.order.Len() > c.max {
+		oldest := c.order.Back()
+		c.order.Remove(oldest)
+		delete(c.entries, oldest.Value.(*layoutEntry).key)
+	}
+}
+
+var layouts = newLayoutCache(256)
 
 var slots = make(chan struct{}, 2)
 
@@ -95,11 +148,18 @@ func main() {
 			return
 		}
 		defer file.Close()
-		playable, err := mp4fix.NewFile(file, info.Size())
-		if err != nil {
-			http.Error(w, "Recording cannot be played", 422)
-			return
+		key := layoutKey{path: file.Name(), size: info.Size(), mtime: info.ModTime().UnixNano()}
+		layout := layouts.get(key)
+		if layout == nil {
+			var err error
+			layout, err = mp4fix.NewLayout(file, info.Size())
+			if err != nil {
+				http.Error(w, "Recording cannot be played", 422)
+				return
+			}
+			layouts.put(key, layout)
 		}
+		playable := layout.Open(file)
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		capRange(r, info.Size())

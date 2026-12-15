@@ -114,8 +114,9 @@
   });
 
   class PreviewCache {
-    constructor() {
+    constructor(maxImages = 32) {
       this.queue = new WorkQueue(4, 2);
+      this.maxImages = Number.isInteger(maxImages) && maxImages > 0 ? maxImages : 32;
       this.metadata = new Map();
       this.images = new Map();
       this.loading = new Map();
@@ -203,7 +204,7 @@
           this.controllers.delete(controller);
           if (image) { image.onload = null; image.onerror = null; }
           if (success && !this.disposed && !controller.signal.aborted) {
-            resolve(remember(this.images, key, {...metadata, image}, 8));
+            resolve(remember(this.images, key, {...metadata, image}, this.maxImages));
           } else {
             if (image) { try { image.src = ''; } catch {} }
             if (!this.disposed) remember(this.failed, key, true, 256);

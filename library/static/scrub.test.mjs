@@ -236,9 +236,9 @@ test('foreground prepare promotes metadata ahead of the background backlog', asy
   cache.dispose();
 });
 
-test('request deduplicates image decode and uses an eight-image LRU without retained promises', async () => {
+test('request deduplicates image decode and uses a bounded LRU without retained promises', async () => {
   const env = harness();
-  const cache = new env.PreviewCache();
+  const cache = new env.PreviewCache(8);
   const first = cache.request(file('0'));
   assert.equal(cache.request(file('0'), true), first);
   await flush();

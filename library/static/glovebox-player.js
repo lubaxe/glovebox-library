@@ -115,8 +115,14 @@ const player = {
     this.telemetryQueue = new window.GloveboxScrub.WorkQueue(2, 1);
     this.telemetryWarmController = new AbortController();
     this.scrubCanvases = {};
+    this.scrubContexts = {};
     this.thumbnailCanvases = {};
     this.thumbnailContexts = {};
+    this.lastCamThumbDraw = {};
+    this.scrubRaf = null;
+    this.hoverRaf = null;
+    this.pointerScrubbing = false;
+    this.scrubRelease = null;
     this.chromeHidden = false;
     this.lastFillPct = -1;
     $('.viewer-stage').append(el('div', { id: 'scrub-status', class: 'scrub-status', role: 'status' }));
@@ -159,8 +165,13 @@ const player = {
       if (v.requestVideoFrameCallback) {
         const frame = () => {
           if (this.videos[cam] === v) {
-            this.lastFrameThumbnail = performance.now();
-            if (!this.chromeHidden && !this.scrubbing && !document.hidden) this.drawThumbnail(cam);
+            const now = performance.now();
+            this.lastFrameThumbnail = now;
+            if (!this.chromeHidden && !this.scrubbing && !document.hidden
+                && now - (this.lastCamThumbDraw?.[cam] || 0) >= 250) {
+              this.lastCamThumbDraw[cam] = now;
+              this.drawThumbnail(cam);
+            }
           }
           v.requestVideoFrameCallback(frame);
         };
@@ -239,24 +250,67 @@ const player = {
     scrub.value = this.offsets[start];
     this.updateScrubVisual(this.offsets[start]);
 
+    // Do NOT call setPointerCapture on <input type="range">: Safari on macOS
+    // intercepts native range drag events and can drop pointerup/change, leaving
+    // scrubbing stuck. Track active drags via window-level release listeners.
+    const releaseScrub = () => {
+      if (!this.pointerScrubbing && !this.scrubbing) return;
+      this.pointerScrubbing = false;
+      this.detachScrubRelease();
+      this.finishScrub();
+    };
     scrub.addEventListener('pointerdown', (event) => {
       if (event.button !== 0) return;
+      this.pointerScrubbing = true;
+      this.attachScrubRelease(releaseScrub);
       this.beginScrub();
-      scrub.setPointerCapture(event.pointerId);
     });
     scrub.addEventListener('input', () => {
+      const target = Number(scrub.value);
+      if (!this.pointerScrubbing && !this.scrubbing) {
+        // Click-to-seek on Safari (where input can fire after pointerup) or
+        // keyboard range adjustment: seek directly without entering stuck scrub state.
+        this.seek(target);
+        return;
+      }
       this.beginScrub();
-      this.previewScrub(Number(scrub.value));
+      this.scrubPosition = target;
+      this.updateScrubVisual(target);
+      if (typeof requestAnimationFrame === 'function') {
+        if (!this.scrubRaf) {
+          this.scrubRaf = requestAnimationFrame(() => {
+            this.scrubRaf = null;
+            if (this.scrubbing) this.previewScrub(this.scrubPosition);
+          });
+        }
+      } else {
+        this.previewScrub(target);
+      }
     });
-    for (const event of ['change', 'pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
-      scrub.addEventListener(event, () => this.finishScrub());
+    for (const event of ['change', 'pointerup', 'pointercancel', 'blur']) {
+      scrub.addEventListener(event, releaseScrub);
     }
 
     // Hover timeline tooltip with live cached sprite preview
     const scrubWrap = $('#scrub-wrap');
     if (scrubWrap) {
-      scrubWrap.addEventListener('pointermove', (e) => this.updateHoverTooltip(e));
+      let lastHoverEvent = null;
+      scrubWrap.addEventListener('pointermove', (e) => {
+        lastHoverEvent = e;
+        if (typeof requestAnimationFrame === 'function') {
+          if (!this.hoverRaf) {
+            this.hoverRaf = requestAnimationFrame(() => {
+              this.hoverRaf = null;
+              if (lastHoverEvent) this.updateHoverTooltip(lastHoverEvent);
+            });
+          }
+        } else {
+          this.updateHoverTooltip(e);
+        }
+      });
       scrubWrap.addEventListener('pointerleave', () => {
+        lastHoverEvent = null;
+        if (this.hoverRaf) { cancelAnimationFrame(this.hoverRaf); this.hoverRaf = null; }
         const tip = $('#scrub-tooltip');
         if (tip) tip.hidden = true;
       });
@@ -369,8 +423,8 @@ const player = {
       const sheet = file ? this.previewCache.read(file) : null;
       if (sheet) {
         const crop = window.GloveboxScrub.frame(sheet, loc.offset);
-        tipCanvas.width = crop.width;
-        tipCanvas.height = crop.height;
+        if (tipCanvas.width !== crop.width) tipCanvas.width = crop.width;
+        if (tipCanvas.height !== crop.height) tipCanvas.height = crop.height;
         tipCanvas.getContext('2d').drawImage(sheet.image, crop.x, crop.y, crop.width, crop.height, 0, 0, crop.width, crop.height);
         tipCanvas.hidden = false;
       } else {
@@ -390,12 +444,14 @@ const player = {
     this.clockSecond = null;
     this.lastSample = undefined;
     const clip = this.clips[i];
+    const needed = new Set(this.neededCameras(clip));
     this.master = null;
     for (const cam of this.cams) {
       const old = this.videos[cam];
       const box = old.parentElement;
       const file = clip.cameras[cam];
-      if (swap) {
+      const want = needed.has(cam) && file;
+      if (swap && want && this.spares[cam].getAttribute('src')) {
         const next = this.spares[cam];
         next.classList.remove('spare');
         old.classList.add('spare');
@@ -405,7 +461,7 @@ const player = {
         unload(old);
       } else {
         old.pause();
-        if (file) old.src = mediaURL(file);
+        if (want) old.src = mediaURL(file);
         else unload(old);
         unload(this.spares[cam]);
       }
@@ -434,8 +490,17 @@ const player = {
     if (b) { b.replaceChildren(icon(name)); b.setAttribute('aria-label', name === 'pause' ? 'Pause' : 'Play'); }
   },
 
+  neededCameras(clip = this.clips[this.i]) {
+    if (!clip) return [];
+    if (this.selectedCamera === 'grid') return this.cams.filter((c) => clip.cameras[c]);
+    if (this.selectedCamera && clip.cameras[this.selectedCamera]) return [this.selectedCamera];
+    const fallback = this.cams.find((c) => clip.cameras[c]);
+    return fallback ? [fallback] : [];
+  },
+
   active() {
-    const loaded = this.cams.map((c) => this.videos[c]).filter((v) => v?.getAttribute('src'));
+    const needed = this.neededCameras();
+    const loaded = needed.map((c) => this.videos[c]).filter((v) => v?.getAttribute('src'));
     const main = this.videos[this.selectedCamera];
     return loaded.includes(main) ? [main, ...loaded.filter((v) => v !== main)] : loaded;
   },
@@ -474,6 +539,12 @@ const player = {
 
   stop() {
     clearTimeout(this.chromeTimer);
+    this.detachScrubRelease();
+    this.pointerScrubbing = false;
+    if (this.scrubRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.scrubRaf);
+    if (this.hoverRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.hoverRaf);
+    this.scrubRaf = null;
+    this.hoverRaf = null;
     this.previewCache?.dispose();
     clearTimeout(this.cameraWatch);
     this.telemetryWarmController?.abort();
@@ -532,12 +603,15 @@ const player = {
     if (this.prepared === k || k >= this.clips.length) return;
     this.prepared = k;
     const clip = this.clips[k];
-    const active = this.active();
+    const needed = new Set(this.neededCameras(clip));
     for (const cam of this.cams) {
       const v = this.spares[cam], file = clip.cameras[cam];
-      v.preload = active.includes(this.videos[cam]) ? 'auto' : 'metadata';
-      if (file) v.src = mediaURL(file);
-      else unload(v);
+      if (needed.has(cam) && file) {
+        v.preload = 'auto';
+        v.src = mediaURL(file);
+      } else {
+        unload(v);
+      }
     }
     this.prefetchTelemetry(clip);
   },
@@ -596,8 +670,30 @@ const player = {
     this.previewScrub(this.scrubPosition);
   },
 
+  attachScrubRelease(handler) {
+    this.detachScrubRelease();
+    this.scrubRelease = handler;
+    for (const event of ['pointerup', 'pointercancel', 'mouseup', 'blur']) {
+      window.addEventListener(event, handler, true);
+    }
+  },
+
+  detachScrubRelease() {
+    if (!this.scrubRelease) return;
+    for (const event of ['pointerup', 'pointercancel', 'mouseup', 'blur']) {
+      window.removeEventListener(event, this.scrubRelease, true);
+    }
+    this.scrubRelease = null;
+  },
+
   finishScrub() {
+    this.pointerScrubbing = false;
+    this.detachScrubRelease();
     if (!this.scrubbing) return;
+    if (this.scrubRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.scrubRaf);
+      this.scrubRaf = null;
+    }
     this.scrubbing = false;
     this.view?.classList?.remove('is-scrubbing');
     this.scrubPosition = null;
@@ -674,9 +770,10 @@ const player = {
       const sheet = this.previewCache.read(file);
       if (sheet) {
         const crop = window.GloveboxScrub.frame(sheet, location.offset);
-        canvas.width = crop.width;
-        canvas.height = crop.height;
-        canvas.getContext('2d').drawImage(sheet.image, crop.x, crop.y, crop.width, crop.height, 0, 0, crop.width, crop.height);
+        if (canvas.width !== crop.width) canvas.width = crop.width;
+        if (canvas.height !== crop.height) canvas.height = crop.height;
+        const context = (this.scrubContexts ||= {})[camera] || (this.scrubContexts[camera] = canvas.getContext('2d'));
+        context.drawImage(sheet.image, crop.x, crop.y, crop.width, crop.height, 0, 0, crop.width, crop.height);
         canvas.hidden = false;
         ready++;
       } else {
@@ -729,9 +826,27 @@ const player = {
         this.setScrubStatus(result ? '' : 'Scrub preview unavailable for this minute');
       });
     }
-    const next = this.clips[this.i + 1];
-    const nextFile = next?.cameras[camera] || (this.selectedCamera === 'grid' && next ? Object.values(next.cameras)[0] : null);
-    if (nextFile) cache.request(nextFile);
+    const nearby = [this.i + 1, this.i - 1, this.i + 2, this.i + 3, this.i + 4]
+      .filter(idx => idx >= 0 && idx < this.clips.length);
+    for (const idx of nearby) {
+      const clip = this.clips[idx];
+      const file = clip?.cameras[camera] || (this.selectedCamera === 'grid' && clip ? Object.values(clip.cameras)[0] : null);
+      if (file) cache.request(file);
+    }
+    // In single-camera view, warm the current minute's sprites for inactive cameras
+    // so the camera rail shows real previews without decoding 5 hidden video streams.
+    if (this.selectedCamera !== 'grid') {
+      for (const cam of this.cams) {
+        if (cam === camera) continue;
+        const file = current.cameras[cam];
+        if (!file || cache.read(file)) continue;
+        cache.request(file).then(sheet => {
+          if (sheet && cache === this.previewCache && this.clips[this.i] === current && !this.chromeHidden) {
+            this.drawThumbnail(cam);
+          }
+        });
+      }
+    }
   },
 
   seek(seconds) {
@@ -866,9 +981,22 @@ const player = {
     const columns = Math.min(3, this.cams.length), rows = Math.ceil(this.cams.length / columns);
     const tile = mosaic ? [index % columns * mosaic.width / columns, Math.floor(index / columns) * mosaic.height / rows, mosaic.width / columns, mosaic.height / rows] : null;
     try {
-      if (!video || video.readyState < 2 || !video.getAttribute('src')) throw Error('no frame');
-      context.drawImage(video, 0, 0, canvas.width, canvas.height);
-      if (grid && tile) grid.drawImage(video, ...tile);
+      if (video && video.readyState >= 2 && video.getAttribute('src')) {
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        if (grid && tile) grid.drawImage(video, ...tile);
+        return;
+      }
+      const file = this.clips[this.i]?.cameras?.[cam];
+      const sheet = file && this.previewCache?.read(file);
+      if (sheet) {
+        const crop = window.GloveboxScrub.frame(sheet, this.master?.currentTime || 0);
+        if (crop) {
+          context.drawImage(sheet.image, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height);
+          if (grid && tile) grid.drawImage(sheet.image, crop.x, crop.y, crop.width, crop.height, ...tile);
+          return;
+        }
+      }
+      throw Error('no frame');
     } catch {
       context.clearRect(0, 0, canvas.width, canvas.height);
       if (grid && tile) grid.clearRect(...tile);
@@ -1008,6 +1136,7 @@ const player = {
     if (camera !== 'grid' && !this.cams.includes(camera)) return;
     this.selectedCamera = camera;
     this.warmPlayback();
+    this.view?.classList?.toggle('is-grid', camera === 'grid');
     $('#cams').classList.toggle('viewer-grid', camera === 'grid');
     for (const box of $('#cams').children) box.classList.toggle('main', box.dataset.cam === camera);
     for (const button of $('#camera-rail').children) button.setAttribute('aria-pressed', String(button.dataset.camera === camera));
@@ -1016,12 +1145,35 @@ const player = {
     this.updateCameraDownload();
     if (!this.master) return;
     const at = this.master.currentTime;
+    const clip = this.clips[this.i];
+    const needed = new Set(this.neededCameras(clip));
     this.stopFrameUpdates();
     this.discardPrepared();
+    for (const cam of this.cams) {
+      const v = this.videos[cam];
+      const file = clip?.cameras?.[cam];
+      if (needed.has(cam) && file) {
+        if (!v.getAttribute('src')) {
+          v.preload = 'auto';
+          v.src = mediaURL(file);
+          v.playbackRate = this.speed;
+          v.addEventListener('loadedmetadata', () => {
+            if (this.clips[this.i] !== clip || !this.neededCameras(clip).includes(cam)) return;
+            const target = this.master && this.master !== v ? this.master.currentTime : at;
+            if (Math.abs(v.currentTime - target) > 0.15) v.currentTime = target;
+            if (this.playing) v.play().catch(() => {});
+          }, { once: true });
+        } else if (Math.abs(v.currentTime - at) > 0.25) {
+          v.currentTime = at;
+        }
+      } else {
+        unload(v);
+      }
+    }
     this.pickMaster();
-    for (const v of this.active()) if (Math.abs(v.currentTime - at) > 0.25) v.currentTime = at;
     if (this.playing) this.play();
     else for (const v of Object.values(this.videos)) v.pause();
+    this.drawThumbnails(true);
     this.startFrameUpdates();
   },
 };
