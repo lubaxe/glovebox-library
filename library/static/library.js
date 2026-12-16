@@ -1,6 +1,6 @@
 'use strict';
 // Archive integration for the GPL Glovebox player. See NOTICE.md.
-let records = [], current = '', busy = false, listPage = 0;
+let records = [], current = '', busy = false, listPage = 0, scanning = false, scanPoll = null;
 let search = '', sourceFilter = '', sortOrder = 'newest';
 let previewObserver;
 const kinds = { sentry: 'SentryClips', saved: 'SavedClips', recent: 'RecentClips' };
@@ -20,23 +20,28 @@ async function api(url, options) {
 function updateTopbarChips() {
   const chips = $('#chips');
   if (!chips) return;
-  if (!records.length) { chips.replaceChildren(); return; }
+  if (!records.length && !scanning) { chips.replaceChildren(); return; }
   const totalBytes = records.reduce((sum, e) => sum + (e.size || 0), 0);
   const keptCount = records.filter(e => e.kept).length;
   const sentryCount = records.filter(e => e.kind === 'SentryClips').length;
-  const items = [
-    el('span', { class: 'chip ok' }, el('span', { class: 'dot' }), `${records.length} recordings`),
-    el('span', { class: 'chip' }, gb(totalBytes)),
-  ];
-  if (sentryCount) items.push(el('span', { class: 'chip warn' }, el('span', { class: 'dot' }), `${sentryCount} sentry`));
-  if (keptCount) items.push(el('span', { class: 'chip ok' }, el('span', { class: 'dot' }), `${keptCount} kept`));
+  const items = [];
+  if (scanning) items.push(el('span', { class: 'chip live' }, el('span', { class: 'dot' }), 'Syncing library…'));
+  if (records.length) {
+    items.push(
+      el('span', { class: 'chip ok' }, el('span', { class: 'dot' }), `${records.length} recordings`),
+      el('span', { class: 'chip' }, gb(totalBytes)),
+    );
+    if (sentryCount) items.push(el('span', { class: 'chip warn' }, el('span', { class: 'dot' }), `${sentryCount} sentry`));
+    if (keptCount) items.push(el('span', { class: 'chip ok' }, el('span', { class: 'dot' }), `${keptCount} kept`));
+  }
   chips.replaceChildren(...items);
+  for (const svg of document.querySelectorAll('.refresh-btn svg')) svg.classList.toggle('spinning', scanning);
 }
 
 function page(name, title, ...nodes) {
   player.stop();
   current = name;
-  document.title = title + ' · Glovebox Archive';
+  document.title = title + ' · Glovebox Library';
   $('#title').textContent = title;
   for (const a of document.querySelectorAll('#nav a')) {
     a.classList.toggle('active', a.dataset.nav === (name.split(':')[0] || 'overview'));
@@ -60,14 +65,60 @@ function empty(title, text) {
   return el('div', { class: 'empty' }, icon('film'), el('h3', {}, title), el('p', { class: 'muted' }, text));
 }
 
-async function refresh() {
-  status('Reading archive…');
+function skeletonGrid(count = 8) {
+  return el('div', { class: 'grid skeleton-grid', 'aria-busy': 'true', 'aria-label': 'Loading recordings' },
+    Array.from({ length: count }, () =>
+      el('article', { class: 'card skeleton-card' },
+        el('div', { class: 'thumb preview-pending' }),
+        el('div', { class: 'card-body' },
+          el('div', { class: 'skeleton-line skeleton-title' }),
+          el('div', { class: 'skeleton-line skeleton-sub' })))));
+}
+
+function showLoadingShell() {
+  if (records.length || current.includes(':event')) return;
+  const kind = location.hash.replace(/^#\/?/, '').split('/')[0];
+  const title = names[kind] || 'Overview';
+  page(kind || '', title, skeletonGrid(8));
+}
+
+function recordsFingerprint(list) {
+  return list.length + ':' + list.map(e => `${e.id}:${e.size}:${e.kept ? 1 : 0}:${e.tags || ''}:${e.note || ''}`).join('|');
+}
+
+async function fetchEvents({ forceRefresh = false, silent = false } = {}) {
+  clearTimeout(scanPoll);
+  if (!records.length && !silent) showLoadingShell();
   try {
-    records = await api('/api/events?refresh=1');
+    const query = forceRefresh ? '?refresh=1&async=1' : '?async=1';
+    const response = await fetch('/api/events' + query);
+    if (!response.ok) throw new Error('Request failed (' + response.status + ')');
+    const isScanning = response.headers.get('X-Library-Scanning') === '1';
+    const next = await response.json();
+    const changed = recordsFingerprint(next) !== recordsFingerprint(records);
+    const hadNone = !records.length;
+    records = next;
+    scanning = isScanning;
     updateTopbarChips();
     status('');
-    route();
-  } catch (error) { status(error.message); }
+    if ((changed || hadNone) && !current.includes(':event')) {
+      if (records.length || !isScanning) route();
+      else showLoadingShell();
+    }
+    if (isScanning) {
+      scanPoll = setTimeout(() => fetchEvents({ silent: true }), 1500);
+    }
+  } catch (error) {
+    scanning = false;
+    updateTopbarChips();
+    status(error.message);
+  }
+}
+
+async function refresh() {
+  scanning = true;
+  updateTopbarChips();
+  await fetchEvents({ forceRefresh: true, silent: true });
 }
 
 function eventCard(event) {
@@ -141,7 +192,7 @@ function buildOverviewHeader() {
           ? `${gb(totalBytes)} across ${sourceCount || 1} ${sourceCount === 1 ? 'source' : 'sources'} · Read-only footage protection`
           : 'Waiting for dashcam footage from your local mount or remote importer.'))),
     el('div', { class: 'hero-actions' },
-      el('button', { type: 'button', class: 'btn-primary', onclick: refresh }, icon('refresh'), 'Refresh library')));
+      el('button', { type: 'button', class: 'btn-primary refresh-btn', onclick: refresh }, icon('refresh'), 'Refresh library')));
 
   const kpi = (href, tone, ic, label, value, sub) => el('a', { class: `stat ${tone}`, href },
     el('div', { class: 'stat-head' }, el('span', { class: 'stat-icon' }, icon(ic)), label),
@@ -419,4 +470,4 @@ function route() {
 }
 window.addEventListener('hashchange', route);
 window.addEventListener('beforeunload', event => { if (busy) { event.preventDefault(); event.returnValue = ''; } });
-refresh();
+fetchEvents();

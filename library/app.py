@@ -107,25 +107,36 @@ def inside(path, root):
 def scan_sources():
     events = {}
     # Do not follow symlink directories, and ignore in-progress transfer files.
-    for folder, dirs, names in os.walk(SOURCES, followlinks=False):
-        dirs[:] = [d for d in dirs if not d.startswith('.') and d.casefold() != 'encryptedclips' and not (Path(folder) / d).is_symlink()]
-        parent = Path(folder)
+    stack = [SOURCES]
+    while stack:
+        parent = stack.pop()
+        try:
+            with os.scandir(parent) as it:
+                entries = list(it)
+        except OSError:
+            continue
         relative = parent.relative_to(SOURCES)
         parts = relative.parts
         kind_index = next((i for i, p in enumerate(parts) if p in KINDS), None)
-        if kind_index is None:
-            continue
-        kind = parts[kind_index]
-        for name in names:
-            match = CLIP.fullmatch(name)
-            if not match:
-                continue
-            path = parent / name
+        kind = parts[kind_index] if kind_index is not None else None
+        for entry in entries:
+            name = entry.name
             try:
-                inside(path, SOURCES)
-                size = path.stat().st_size
-            except (OSError, ValueError):
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if not name.startswith('.') and name.casefold() != 'encryptedclips':
+                        stack.append(Path(entry.path))
+                    continue
+                if kind is None:
+                    continue
+                match = CLIP.fullmatch(name)
+                if not match:
+                    continue
+                size = entry.stat(follow_symlinks=False).st_size
+            except OSError:
                 continue
+            path = Path(entry.path)
             # Recent driving is retained as a minute across all available cameras.
             # Saved/Sentry retain the complete event directory.
             event_parts = parts[:kind_index + 2] if kind in {'SavedClips', 'SentryClips'} else parts
@@ -238,16 +249,28 @@ def rescan():
         cache['scanning'] = False
 
 
-def scanned(refresh=False):
+def scanned(refresh=False, nonblocking=False):
     """Discovered source events. After the first scan a stale cache refreshes
     in the background, so video requests never wait on a walk of the archive."""
     with scan_lock:
+        if nonblocking and not app.config.get('TESTING'):
+            if (refresh or not cache['at'] or time.monotonic() - cache['at'] > 60) and not cache['scanning']:
+                cache['scanning'] = True
+                threading.Thread(target=rescan, daemon=True).start()
+            return cache['events']
         if refresh or not cache['at']:
             cache.update(events=scan_sources(), at=time.monotonic())
         elif time.monotonic() - cache['at'] > 60 and not cache['scanning']:
             cache['scanning'] = True
             threading.Thread(target=rescan, daemon=True).start()
         return cache['events']
+
+
+def start_background_scan():
+    with scan_lock:
+        if not cache['at'] and not cache['scanning'] and SOURCES.is_dir():
+            cache['scanning'] = True
+            threading.Thread(target=rescan, daemon=True).start()
 
 
 def kept_event(manifest):
@@ -280,8 +303,8 @@ def find_event(event_id):
     return scanned().get(event_id)
 
 
-def catalog(refresh=False):
-    events = {key: dict(value) for key, value in scanned(refresh).items()}
+def catalog(refresh=False, nonblocking=False):
+    events = {key: dict(value) for key, value in scanned(refresh, nonblocking=nonblocking).items()}
     for manifest in RETAINED.glob('*/manifest.json'):
         if saved := kept_event(manifest):
             events[saved['id']] = saved
@@ -371,24 +394,40 @@ def home():
     return render_template('index.html')
 
 
-@app.get('/api/events')
-def events():
-    records = catalog(request.args.get('refresh') == '1')
+def _warm_after_events(records_snapshot):
+    """Queue telemetry and scrub sprite warming off the request thread."""
+    ordered = sorted(records_snapshot.values(), key=lambda event: event['date'], reverse=True)
     if RECORDING_SERVER:
         paths = []
-        for event in sorted(records.values(), key=lambda event: event['date'], reverse=True)[:8]:
+        for event in ordered[:8]:
             candidates = event['_videos']
-            path = next((path for path in candidates if path.name.endswith('-front.mp4')), candidates[0])
+            if not candidates:
+                continue
+            path = next((p for p in candidates if p.name.endswith('-front.mp4')), candidates[0])
             try:
                 paths.append(inside(path, RETAINED if event['kept'] else SOURCES))
             except (OSError, ValueError):
                 continue
         server = RECORDING_SERVER
         telemetry_warmer.enqueue(paths, DATA / 'telemetry', lambda path: fetch_telemetry(path, server))
-    scrub_cache.warm([path for event in sorted(records.values(), key=lambda event: event['date'], reverse=True)
-                      for path in event_videos(event)], DATA / 'scrub')
-    return jsonify(sorted(({k: v for k, v in e.items() if not k.startswith('_')}
-                           for e in records.values()), key=lambda e: e['date'], reverse=True))
+    scrub_cache.warm([path for event in ordered for path in event_videos(event)], DATA / 'scrub')
+
+
+@app.get('/api/events')
+def events():
+    refresh_flag = request.args.get('refresh') == '1'
+    nonblocking = request.args.get('async') == '1'
+    records = catalog(refresh_flag, nonblocking=nonblocking)
+    if RECORDING_SERVER or records:
+        if nonblocking:
+            threading.Thread(target=_warm_after_events, args=(dict(records),), daemon=True).start()
+        else:
+            _warm_after_events(records)
+    payload = sorted(({k: v for k, v in e.items() if not k.startswith('_')}
+                      for e in records.values()), key=lambda e: e['date'], reverse=True)
+    resp = jsonify(payload)
+    resp.headers['X-Library-Scanning'] = '1' if cache.get('scanning') else '0'
+    return resp
 
 
 @app.get('/api/events/<event_id>/videos')
@@ -811,3 +850,7 @@ def update(event_id):
             app.logger.exception('Retention copy failed')
             return jsonify(error='Copy failed; recording is not marked kept. Check free space, permissions and source availability.'), 409
     return jsonify(status='ok')
+
+
+if RECORDING_SERVER and not app.config.get('TESTING'):
+    start_background_scan()

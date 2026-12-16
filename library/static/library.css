@@ -30,7 +30,20 @@
   width: 100%; padding-left: 36px; padding-right: 12px;
 }
 .archive-toolbar select { min-width: 150px; max-width: 220px; }
-.archive-toolbar .refresh-btn svg.spinning { animation: preview-spin .8s linear infinite; }
+.archive-toolbar .refresh-btn svg.spinning,
+.hero-actions .refresh-btn svg.spinning { animation: preview-spin .8s linear infinite; }
+
+/* Skeleton shimmer cards for instant first-paint loading */
+.skeleton-card { pointer-events: none; }
+.skeleton-card .thumb::after { display: none; }
+.skeleton-line {
+  height: 12px; border-radius: 6px;
+  background: linear-gradient(110deg, var(--surface-2) 20%, var(--surface-3) 40%, var(--surface-2) 60%);
+  background-size: 220% 100%;
+  animation: preview-shimmer 1.6s infinite;
+}
+.skeleton-title { width: 68%; height: 14px; }
+.skeleton-sub { width: 46%; margin-top: 4px; }
 
 .archive-summary {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
