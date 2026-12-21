@@ -1286,14 +1286,14 @@ const player = {
         this.setScrubStatus(result ? '' : 'Scrub preview unavailable for this minute');
       });
     }
-    // In single-camera view, warm the current minute's sprites for inactive cameras
-    // so the camera rail shows real previews without decoding 5 hidden video streams.
+    // In single-camera view, prioritize the current minute's sprites for inactive cameras
+    // ahead of future minutes so every bottom-rail thumbnail populates right away.
     if (this.selectedCamera !== 'grid') {
       for (const cam of this.cams) {
         if (cam === camera) continue;
         const file = current.cameras[cam];
         if (!file || cache.read(file)) continue;
-        cache.request(file).then(sheet => {
+        cache.request(file, true).then(sheet => {
           if (sheet && cache === this.previewCache && this.clips[this.i] === current && !this.chromeHidden) {
             this.drawThumbnail(cam);
           }

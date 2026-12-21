@@ -494,6 +494,22 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(playback.read_json(directory / (key + '.json'))['frames'], 3)
         self.assertFalse(list(directory.glob('*.pending*')))
 
+    def test_sprite_allows_partial_trailing_row(self):
+        path, _ = self.playback_video()
+        directory = module.DATA / 'scrub'
+        key = playback.source_key(path)
+        stderr = '\n'.join(f'[Parsed_showinfo_4] n: {i}' for i in range(120)).encode()
+        def run(command, **kwargs):
+            if command[0] == 'ffprobe':
+                return subprocess.CompletedProcess(command, 0, b'{"format":{"duration":"60.077"}}')
+            Path(command[-1]).write_bytes(b'\xff\xd8jpeg')
+            return subprocess.CompletedProcess(command, 0, stderr=stderr)
+        with patch.object(playback.subprocess, 'run', side_effect=run):
+            self.assertTrue(playback.generate_sprite(path, directory, key))
+        meta = playback.read_json(directory / (key + '.json'))
+        self.assertEqual(meta['state'], 'ready')
+        self.assertEqual(meta['frames'], 120)
+
     def test_sprite_rejects_long_duration_and_changed_source(self):
         path, _ = self.playback_video()
         directory = module.DATA / 'scrub'

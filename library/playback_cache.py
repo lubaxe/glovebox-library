@@ -119,12 +119,14 @@ def generate_sprite(path, directory, key):
         result = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'info', '-nostdin',
                                  '-skip_frame', 'nokey', '-threads', '1', '-t', str(MAX_DURATION), '-i', str(path),
                                  '-an', '-sn', '-dn', '-filter_threads', '1', '-vf', filters,
-                                 '-frames:v', '1', '-threads', '1', '-q:v', '5', '-y', str(temporary)],
+                                 '-frames:v', '1', '-update', '1', '-threads', '1', '-q:v', '5', '-y', str(temporary)],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                 timeout=75, check=True)
         numbers = re.findall(rb'Parsed_showinfo_\d+[^\r\n]*\bn:\s*(\d+)', result.stderr)
         frames = len(numbers)
-        if (not frames or frames > capacity or math.ceil(frames / COLUMNS) != rows
+        # Allow a partial trailing tile row (e.g. 60.08s clip -> capacity 121 / 13 rows,
+        # 120 keyframes / 12 filled rows); scrub.js indexes strictly by frames & columns.
+        if (not frames or frames > capacity
                 or temporary.stat().st_size == 0 or source_key(path) != key):
             return False
         with temporary.open('rb') as handle:
