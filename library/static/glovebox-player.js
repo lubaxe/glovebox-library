@@ -623,17 +623,21 @@ const player = {
 
   effectiveCameraQuality() {
     if (this.quality === 'mobile') return 'mobile';
-    if (this.quality === 'original') return 'original';
-    return isIOS ? 'mobile' : 'original';
+    return 'original';
   },
 
   effectiveGridQuality() {
-    if (this.quality === 'mobile') return 'mobile';
-    return isIOS ? 'mobile' : 'hd';
+    return this.quality === 'mobile' || isIOS ? 'mobile' : 'hd';
   },
 
   useGridProxy() {
-    return Boolean(this.hlsMode && this.gridProxyVideo && this.selectedCamera === 'grid' && this.quality !== 'original');
+    // Only proxy 3x2 grid into a single H.264 stream on iOS (limited concurrent
+    // hardware decoders) or when the user explicitly selects Mobile (Fast).
+    // Desktop Auto stays lossless Original for instant startup with zero CPU transcoding.
+    return Boolean(
+      this.hlsMode && this.gridProxyVideo && this.selectedCamera === 'grid' &&
+      (this.quality === 'mobile' || (this.quality === 'auto' && isIOS))
+    );
   },
 
   setQuality(next) {
@@ -685,9 +689,11 @@ const player = {
       else video.addEventListener('loadedmetadata', onReady, { once: true });
     } else if (typeof window !== 'undefined' && typeof window.Hls === 'function' && window.Hls.isSupported()) {
       const hls = new window.Hls({
-        maxBufferLength: 20,
-        maxMaxBufferLength: 40,
-        backBufferLength: 10,
+        maxBufferLength: 15,
+        maxMaxBufferLength: 30,
+        backBufferLength: 8,
+        manifestLoadingTimeOut: 20000,
+        fragLoadingTimeOut: 45000,
         enableWorker: true,
       });
       this.hlsInstances[cam] = hls;

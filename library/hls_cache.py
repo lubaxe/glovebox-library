@@ -28,7 +28,15 @@ _duration_cache = {}
 _duration_lock = threading.Lock()
 _hw_lock = threading.Lock()
 _hw_encoder = None
-_transcode_slots = threading.BoundedSemaphore(2)
+_transcode_slots = threading.BoundedSemaphore(1)
+
+
+def _low_priority():
+    """Lower ffmpeg transcode CPU priority so web serving and media apps stay responsive."""
+    try:
+        os.nice(15)
+    except (AttributeError, OSError):
+        pass
 
 
 def detect_hw_encoder():
@@ -438,6 +446,7 @@ class HlsCache:
         self.touch_lock = threading.Lock()
         self.touch_at = {}
         self.warm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='hls-warm')
+        self.transcode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='hls-xcode')
         self.warm_lock = threading.Lock()
         self.warm_queued = set()
 
@@ -509,6 +518,7 @@ class HlsCache:
                         if hw == 'vaapi':
                             cmd = [
                                 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                                '-threads', '2',
                                 '-vaapi_device', VAAPI_DEVICE,
                                 '-i', str(path), '-an', '-sn', '-dn',
                                 '-vf', "fps=24,scale='min(1280,iw)':-2,format=nv12,hwupload",
@@ -519,13 +529,15 @@ class HlsCache:
                         else:
                             cmd = [
                                 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                                '-threads', '2',
                                 '-i', str(path), '-an', '-sn', '-dn',
                                 '-vf', "fps=24,scale='min(1280,iw)':-2",
                                 *_encoder_args('software', 2200, 3200, fps=24),
                                 '-movflags', 'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
                                 '-f', 'mp4', '-y', str(raw_tmp),
                             ]
-                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=90, check=True)
+                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120, check=True,
+                                       preexec_fn=_low_priority if os.name == 'posix' else None)
                 if source_key(path) != src_check:
                     raise OSError('Source changed during HLS generation')
                 _split_fmp4(raw_tmp, init_tmp, seg_tmp)
@@ -577,7 +589,7 @@ class HlsCache:
             raw_tmp, init_tmp, seg_tmp = Path(name_raw), Path(name_init), Path(name_seg)
             try:
                 hw = detect_hw_encoder()
-                cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin']
+                cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-filter_complex_threads', '2']
                 if hw == 'vaapi':
                     cmd += ['-vaapi_device', VAAPI_DEVICE]
                 filter_parts = []
@@ -604,12 +616,14 @@ class HlsCache:
                 cmd += [
                     '-filter_complex', ';'.join(filter_parts),
                     '-map', '[out]', '-t', f'{dur:.3f}', '-an', '-sn', '-dn',
+                    '-threads', '3',
                     *_encoder_args(hw, br, mr, fps=24, qp=qp),
                     '-movflags', 'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
                     '-f', 'mp4', '-y', str(raw_tmp),
                 ]
                 with _transcode_slots:
-                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180, check=True)
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180, check=True,
+                                   preexec_fn=_low_priority if os.name == 'posix' else None)
                 _split_fmp4(raw_tmp, init_tmp, seg_tmp)
                 ranges = _build_byteranges(init_tmp, seg_tmp, total_duration=dur)
                 os.replace(init_tmp, init_path)
@@ -647,7 +661,8 @@ class HlsCache:
                 with self.warm_lock:
                     self.warm_queued.discard(key)
 
-        self.warm_pool.submit(run)
+        pool = self.warm_pool if profile == 'original' else self.transcode_pool
+        pool.submit(run)
 
     def warm_grid_segment(self, camera_paths, directory, profile='grid-mobile'):
         try:
@@ -670,7 +685,7 @@ class HlsCache:
                 with self.warm_lock:
                     self.warm_queued.discard(key)
 
-        self.warm_pool.submit(run)
+        self.transcode_pool.submit(run)
 
     def _touch(self, *paths):
         now = time.time()
@@ -696,8 +711,16 @@ class HlsCache:
             self.last_prune = now
             entries = []
             total = 0
+            cutoff = time.time() - 300
             for p in directory.iterdir():
-                if not p.is_file() or '.pending.' in p.name:
+                if not p.is_file():
+                    continue
+                if '.pending.' in p.name:
+                    try:
+                        if p.stat().st_mtime < cutoff:
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     continue
                 try:
                     st = p.stat()

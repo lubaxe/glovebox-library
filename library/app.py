@@ -587,15 +587,16 @@ def hls_playlist(event_id, camera):
         abort(404)
     hls_dir = DATA / 'hls'
     # For original lossless mode, remux minute 0 inline (~0.3s) if uncached so
-    # even the very first view gets 4s #EXT-X-BYTERANGE seeking right away.
+    # even the very first view gets 4s #EXT-X-BYTERANGE seeking right away, and
+    # warm the next couple of minutes in the background. Avoid queuing mobile
+    # transcodes until minute 0 has finished so CPU isn't split on first play.
     if quality == 'original':
         try:
             hls_cache.ensure_segment(entries[0][1], hls_dir, profile='original')
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
-    # Warm the next couple of minutes in the background.
-    for _, warm_path, _, _ in entries[1:3]:
-        hls_cache.warm_segment(warm_path, hls_dir, profile=quality)
+        for _, warm_path, _, _ in entries[1:3]:
+            hls_cache.warm_segment(warm_path, hls_dir, profile='original')
     body = []
     max_dur = [1.0]
     q_param = f'&quality={quality}' if quality != 'original' else ''
@@ -636,11 +637,13 @@ def hls_segment(event_id, index, part):
         init_path, seg_path = hls_cache.ensure_segment(path, hls_dir, profile=quality)
     except (OSError, ValueError, subprocess.SubprocessError):
         abort(503)
-    # Warm the next minute of the same camera in the background.
+    # Warm the next minute(s) of the same camera in the background.
     if part == 'seg.m4s':
         match = CLIP.fullmatch(path.name)
         if match:
             cam = match[2]
+            warm_limit = 2 if quality == 'original' else 1
+            warmed = 0
             for next_path in event['_videos'][index + 1:]:
                 nm = CLIP.fullmatch(next_path.name)
                 if nm and nm[2] == cam:
@@ -648,7 +651,9 @@ def hls_segment(event_id, index, part):
                         hls_cache.warm_segment(inside(next_path, root), hls_dir, profile=quality)
                     except (OSError, ValueError):
                         pass
-                    break
+                    warmed += 1
+                    if warmed >= warm_limit:
+                        break
     target = init_path if part == 'init.mp4' else seg_path
     mime = 'video/mp4' if part == 'init.mp4' else 'video/iso.segment'
     response = send_file(target, conditional=True, mimetype=mime)

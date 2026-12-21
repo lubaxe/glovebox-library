@@ -313,7 +313,7 @@ function retentionPanel(event) {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tags: tags.value, note: note.value, keep: retain }),
       });
-      records = await api('/api/events');
+      records = await api('/api/events?async=1');
       updateTopbarChips();
       await showEvent(event.id);
       status(retain ? 'Kept permanently. The source can now expire without losing this copy.' : 'Notes saved.');
