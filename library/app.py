@@ -23,10 +23,16 @@ from urllib.error import HTTPError, URLError
 from flask import Flask, Response, abort, jsonify, render_template, request, send_file, stream_with_context
 try:
     from playback_cache import ScrubCache, TelemetryWarmer, cached_telemetry
-    from hls_cache import HlsCache, export_clip, mp4_duration
+    from hls_cache import (
+        HlsCache, detect_hw_encoder, export_clip,
+        grid_cache_key, mp4_duration, profile_cache_key,
+    )
 except ModuleNotFoundError:
     from library.playback_cache import ScrubCache, TelemetryWarmer, cached_telemetry
-    from library.hls_cache import HlsCache, export_clip, mp4_duration
+    from library.hls_cache import (
+        HlsCache, detect_hw_encoder, export_clip,
+        grid_cache_key, mp4_duration, profile_cache_key,
+    )
 
 app = Flask(__name__, root_path=str(Path(__file__).resolve().parent))
 app.config['MAX_CONTENT_LENGTH'] = 16384
@@ -51,6 +57,7 @@ telemetry_warmer = TelemetryWarmer()
 hls_cache = HlsCache()
 _upstream_local = threading.local()
 CAMERA_NAME = re.compile(r'^[a-z0-9_]+$', re.I)
+STAMP_RE = re.compile(r'^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$')
 
 
 def _recording_request(target_path, headers):
@@ -386,7 +393,7 @@ def health():
                 response.read()
         except (OSError, URLError):
             return jsonify(status='recording helper unavailable'), 503
-    return jsonify(status='ok')
+    return jsonify(status='ok', hw_encoder=detect_hw_encoder())
 
 
 @app.get('/')
@@ -514,6 +521,46 @@ def scrub_image(event_id, index):
     return response
 
 
+def _hls_quality(value):
+    return 'mobile' if value == 'mobile' else 'original'
+
+
+def _grid_quality(value):
+    return 'grid-hd' if value == 'hd' else 'grid-mobile'
+
+
+def _event_minutes(event):
+    root = RETAINED if event['kept'] else SOURCES
+    minutes = {}
+    for index, path in enumerate(event['_videos']):
+        match = CLIP.fullmatch(path.name)
+        if not match:
+            continue
+        try:
+            resolved = inside(path, root)
+        except (OSError, ValueError):
+            continue
+        minutes.setdefault(match[1], {})[match[2]] = (index, resolved)
+    return minutes
+
+
+def _emit_hls_entries(lines, map_uri, seg_uri, duration, ranges, target_duration_ref):
+    lines.append(f'#EXT-X-MAP:URI="{map_uri}"')
+    if ranges:
+        for r in ranges:
+            d = float(r['duration'])
+            if d > target_duration_ref[0]:
+                target_duration_ref[0] = d
+            lines.append(f'#EXTINF:{d:.3f},')
+            lines.append(f'#EXT-X-BYTERANGE:{int(r["length"])}@{int(r["offset"])}')
+            lines.append(seg_uri)
+    else:
+        if duration > target_duration_ref[0]:
+            target_duration_ref[0] = duration
+        lines.append(f'#EXTINF:{duration:.3f},')
+        lines.append(seg_uri)
+
+
 @app.get('/api/hls/<event_id>/<camera>/index.m3u8')
 def hls_playlist(event_id, camera):
     if not CAMERA_NAME.fullmatch(camera):
@@ -521,6 +568,7 @@ def hls_playlist(event_id, camera):
     event = find_event(event_id)
     if event is None:
         abort(404)
+    quality = _hls_quality(request.args.get('quality'))
     root = RETAINED if event['kept'] else SOURCES
     entries = []
     for index, path in enumerate(event['_videos']):
@@ -534,35 +582,149 @@ def hls_playlist(event_id, camera):
             continue
         dur = mp4_duration(resolved)
         rev = f'{stat.st_size}-{stat.st_mtime_ns}'
-        entries.append((index, dur, rev))
+        entries.append((index, resolved, dur, rev))
     if not entries:
         abort(404)
-    target_duration = max(1, int(max(dur for _, dur, _ in entries)) + 1)
-    lines = [
+    hls_dir = DATA / 'hls'
+    # For original lossless mode, remux minute 0 inline (~0.3s) if uncached so
+    # even the very first view gets 4s #EXT-X-BYTERANGE seeking right away.
+    if quality == 'original':
+        try:
+            hls_cache.ensure_segment(entries[0][1], hls_dir, profile='original')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    # Warm the next couple of minutes in the background.
+    for _, warm_path, _, _ in entries[1:3]:
+        hls_cache.warm_segment(warm_path, hls_dir, profile=quality)
+    body = []
+    max_dur = [1.0]
+    q_param = f'&quality={quality}' if quality != 'original' else ''
+    for pos, (index, resolved, dur, rev) in enumerate(entries):
+        if pos > 0:
+            body.append('#EXT-X-DISCONTINUITY')
+        key = profile_cache_key(resolved, quality)
+        ranges = hls_cache.cached_ranges(key, hls_dir)
+        map_uri = f'/api/hls/{event_id}/{index}/init.mp4?v={rev}{q_param}'
+        seg_uri = f'/api/hls/{event_id}/{index}/seg.m4s?v={rev}{q_param}'
+        _emit_hls_entries(body, map_uri, seg_uri, dur, ranges, max_dur)
+    target_duration = max(1, int(max_dur[0]) + 1)
+    header = [
         '#EXTM3U',
         '#EXT-X-VERSION:7',
         f'#EXT-X-TARGETDURATION:{target_duration}',
         '#EXT-X-MEDIA-SEQUENCE:0',
         '#EXT-X-PLAYLIST-TYPE:VOD',
     ]
-    for pos, (index, dur, rev) in enumerate(entries):
-        if pos > 0:
-            lines.append('#EXT-X-DISCONTINUITY')
-        lines.append(f'#EXT-X-MAP:URI="/api/hls/{event_id}/{index}/init.mp4?v={rev}"')
-        lines.append(f'#EXTINF:{dur:.3f},')
-        lines.append(f'/api/hls/{event_id}/{index}/seg.m4s?v={rev}')
-    lines.append('#EXT-X-ENDLIST')
-    return Response('\n'.join(lines) + '\n', mimetype='application/vnd.apple.mpegurl',
+    return Response('\n'.join(header + body + ['#EXT-X-ENDLIST']) + '\n',
+                    mimetype='application/vnd.apple.mpegurl',
                     headers={'Cache-Control': 'private, no-cache'})
 
 
 @app.get('/api/hls/<event_id>/<int:index>/<any("init.mp4", "seg.m4s"):part>')
 def hls_segment(event_id, index, part):
-    path = recording_file(event_id, index)
+    event = find_event(event_id)
+    if event is None or index < 0 or index >= len(event['_videos']):
+        abort(404)
+    root = RETAINED if event['kept'] else SOURCES
     try:
-        init_path, seg_path = hls_cache.ensure_segment(path, DATA / 'hls')
+        path = inside(event['_videos'][index], root)
+    except (OSError, ValueError):
+        abort(404)
+    quality = _hls_quality(request.args.get('quality'))
+    hls_dir = DATA / 'hls'
+    try:
+        init_path, seg_path = hls_cache.ensure_segment(path, hls_dir, profile=quality)
     except (OSError, ValueError, subprocess.SubprocessError):
         abort(503)
+    # Warm the next minute of the same camera in the background.
+    if part == 'seg.m4s':
+        match = CLIP.fullmatch(path.name)
+        if match:
+            cam = match[2]
+            for next_path in event['_videos'][index + 1:]:
+                nm = CLIP.fullmatch(next_path.name)
+                if nm and nm[2] == cam:
+                    try:
+                        hls_cache.warm_segment(inside(next_path, root), hls_dir, profile=quality)
+                    except (OSError, ValueError):
+                        pass
+                    break
+    target = init_path if part == 'init.mp4' else seg_path
+    mime = 'video/mp4' if part == 'init.mp4' else 'video/iso.segment'
+    response = send_file(target, conditional=True, mimetype=mime)
+    response.headers['Cache-Control'] = 'private, max-age=31536000, immutable' if request.args.get('v') else 'private, no-cache'
+    return response
+
+
+@app.get('/api/hls-grid/<event_id>/index.m3u8')
+def hls_grid_playlist(event_id):
+    event = find_event(event_id)
+    if event is None:
+        abort(404)
+    quality_arg = 'hd' if request.args.get('quality') == 'hd' else 'mobile'
+    profile = _grid_quality(quality_arg)
+    minutes = _event_minutes(event)
+    if not minutes:
+        abort(404)
+    stamps = sorted(minutes)
+    hls_dir = DATA / 'hls'
+    body = []
+    max_dur = [1.0]
+    for pos, stamp in enumerate(stamps):
+        cams = {cam: info[1] for cam, info in minutes[stamp].items()}
+        sample = cams.get('front') or next(iter(cams.values()))
+        dur = mp4_duration(sample)
+        key = grid_cache_key(cams, profile)
+        ranges = hls_cache.cached_ranges(key, hls_dir)
+        if pos > 0:
+            body.append('#EXT-X-DISCONTINUITY')
+        map_uri = f'/api/hls-grid/{event_id}/{stamp}/init.mp4?quality={quality_arg}&v={key[:16]}'
+        seg_uri = f'/api/hls-grid/{event_id}/{stamp}/seg.m4s?quality={quality_arg}&v={key[:16]}'
+        _emit_hls_entries(body, map_uri, seg_uri, dur, ranges, max_dur)
+    # Warm minute 1 only if minute 0 is already cached, avoiding CPU contention
+    # between two 6-camera decodes on initial playback.
+    if len(stamps) > 1:
+        first_cams = {cam: info[1] for cam, info in minutes[stamps[0]].items()}
+        if hls_cache.is_cached(grid_cache_key(first_cams, profile), hls_dir):
+            next_cams = {cam: info[1] for cam, info in minutes[stamps[1]].items()}
+            hls_cache.warm_grid_segment(next_cams, hls_dir, profile=profile)
+    target_duration = max(1, int(max_dur[0]) + 1)
+    header = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        f'#EXT-X-TARGETDURATION:{target_duration}',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-PLAYLIST-TYPE:VOD',
+    ]
+    return Response('\n'.join(header + body + ['#EXT-X-ENDLIST']) + '\n',
+                    mimetype='application/vnd.apple.mpegurl',
+                    headers={'Cache-Control': 'private, no-cache'})
+
+
+@app.get('/api/hls-grid/<event_id>/<stamp>/<any("init.mp4", "seg.m4s"):part>')
+def hls_grid_segment(event_id, stamp, part):
+    if not STAMP_RE.fullmatch(stamp):
+        abort(404)
+    event = find_event(event_id)
+    if event is None:
+        abort(404)
+    minutes = _event_minutes(event)
+    if stamp not in minutes:
+        abort(404)
+    quality_arg = 'hd' if request.args.get('quality') == 'hd' else 'mobile'
+    profile = _grid_quality(quality_arg)
+    cams = {cam: info[1] for cam, info in minutes[stamp].items()}
+    hls_dir = DATA / 'hls'
+    try:
+        init_path, seg_path, _ = hls_cache.ensure_grid_segment(cams, hls_dir, profile=profile)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        abort(503)
+    if part == 'seg.m4s':
+        stamps = sorted(minutes)
+        pos = stamps.index(stamp)
+        if pos + 1 < len(stamps):
+            next_cams = {cam: info[1] for cam, info in minutes[stamps[pos + 1]].items()}
+            hls_cache.warm_grid_segment(next_cams, hls_dir, profile=profile)
     target = init_path if part == 'init.mp4' else seg_path
     mime = 'video/mp4' if part == 'init.mp4' else 'video/iso.segment'
     response = send_file(target, conditional=True, mimetype=mime)
@@ -849,7 +1011,7 @@ def update(event_id):
         except OSError:
             app.logger.exception('Retention copy failed')
             return jsonify(error='Copy failed; recording is not marked kept. Check free space, permissions and source availability.'), 409
-    return jsonify(status='ok')
+    return jsonify(status='ok', hw_encoder=detect_hw_encoder())
 
 
 if RECORDING_SERVER and not app.config.get('TESTING'):

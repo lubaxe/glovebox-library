@@ -521,6 +521,25 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(playback.read_json(target), {'old': True})
         self.assertEqual(list(target.parent.iterdir()), [target])
 
+    def test_hls_lock_and_encoder_args(self):
+        hls = importlib.import_module(module.HlsCache.__module__)
+        cache = hls.HlsCache()
+        # Grid cache keys carry a 'grid-' prefix and must map to a valid lock shard.
+        p, _ = self.playback_video()
+        gkey = hls.grid_cache_key({'front': p}, 'grid-mobile')
+        self.assertTrue(gkey.startswith('grid-'))
+        lock = cache._lock_for(gkey)
+        self.assertIn(lock, cache.locks)
+        # VAAPI uses CQP (supported by Debian main intel-media-va-driver on UHD GPUs).
+        va = hls._encoder_args('vaapi', 2400, 3500, fps=24, qp=24)
+        self.assertIn('-rc_mode', va)
+        self.assertEqual(va[va.index('-rc_mode') + 1], 'CQP')
+        self.assertEqual(va[va.index('-qp') + 1], '24')
+        self.assertNotIn('-b:v', va)
+        sw = hls._encoder_args('software', 2200, 3200, fps=24)
+        self.assertIn('libx264', sw)
+        self.assertIn('-b:v', sw)
+
 
 if __name__ == '__main__':
     unittest.main()

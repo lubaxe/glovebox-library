@@ -527,11 +527,34 @@ a.stat:hover .stat-head::after { transform: translateX(2px); color: var(--accent
   grid-template-rows: repeat(var(--camera-rows, 2), minmax(0, 1fr));
   gap: 2px; background: #040609;
 }
+/* Single-stream 3x2 grid proxy: one <video> shows all 6 cameras with zero JS sync drift */
+.cinema-viewer .cams.grid-proxy {
+  display: block;
+}
+.cinema-viewer .cam.grid-proxy-cam {
+  position: relative; width: 100%; height: 100%; cursor: pointer;
+}
+.cinema-viewer .cams.grid-proxy .cam:not(.grid-proxy-cam) { display: none !important; }
+.cinema-viewer .cams:not(.grid-proxy) .cam.grid-proxy-cam { display: none !important; }
+.cinema-viewer .cams.grid-proxy .cam.grid-proxy-cam .label { display: none !important; }
+.cinema-viewer .cams.grid-proxy .cam.grid-proxy-cam video {
+  width: 100%; height: 100%; object-fit: contain; display: block;
+}
+.cinema-viewer.is-scrubbing.is-grid .cams.grid-proxy {
+  display: grid;
+  grid-template-columns: repeat(var(--camera-columns, 3), minmax(0, 1fr));
+  grid-template-rows: repeat(var(--camera-rows, 2), minmax(0, 1fr));
+  gap: 2px;
+}
+.cinema-viewer.is-scrubbing.is-grid .cams.grid-proxy .cam.grid-proxy-cam { display: none !important; }
+.cinema-viewer.is-scrubbing.is-grid .cams.grid-proxy .cam:not(.grid-proxy-cam) { display: block !important; }
+
 /* In 6-camera grid view, dock the scrubbing bar below the grid so it never covers the bottom cameras */
 .cinema-viewer.is-grid .viewer-stage {
   display: flex; flex-direction: column;
 }
-.cinema-viewer.is-grid .cams.viewer-grid {
+.cinema-viewer.is-grid .cams.viewer-grid,
+.cinema-viewer.is-grid .cams.grid-proxy {
   position: relative; inset: auto; flex: 1; min-height: 0;
 }
 .cinema-viewer.is-grid .viewer-dock {

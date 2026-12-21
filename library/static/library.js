@@ -392,26 +392,34 @@ async function showEvent(id) {
 }
 
 function watchPlayerLoading() {
-  for (const camera of player.cams) {
-    const box = player.videos[camera].parentElement;
+  const targets = player.cams.map(camera => ({ key: camera, video: player.videos[camera], spare: player.spares?.[camera], name: CAMERA_NAMES[camera] || camera }));
+  if (player.gridProxyVideo) {
+    targets.push({ key: 'grid', video: player.gridProxyVideo, spare: null, name: '6-camera grid' });
+  }
+  for (const { key, video: initialVideo, spare, name } of targets) {
+    if (!initialVideo) continue;
+    const box = initialVideo.parentElement;
     const label = el('span', { class: 'camera-loading', role: 'status' }, 'Loading camera…');
     box.append(label);
     let loadingTimer = null;
+    function getVideo() {
+      return key === 'grid' ? player.gridProxyVideo : player.videos[key];
+    }
     function update() {
-      const video = player.videos[camera];
+      const video = getVideo();
       if (!video) return;
       const loading = Boolean(video.getAttribute('src') || video.dataset?.hlsSrc) && !video.error && video.readyState < 2;
       box.classList.toggle('stream-error', !!video.error);
-      label.textContent = video.error ? 'Camera file is incomplete or cannot be decoded.' : 'Loading ' + (CAMERA_NAMES[camera] || camera) + '…';
-      const choice = $('#camera-rail').querySelector('[data-camera="' + camera + '"]');
+      label.textContent = video.error ? 'Camera file is incomplete or cannot be decoded.' : 'Loading ' + name + '…';
+      const choice = $('#camera-rail').querySelector('[data-camera="' + key + '"]');
       if (loading) {
         if (!loadingTimer && !box.classList.contains('stream-loading')) {
           // Debounce transient readyState dips (chunk fetches / minute swaps) so
           // cameras don't flicker dark during normal playback.
           loadingTimer = setTimeout(() => {
             loadingTimer = null;
-            const current = player.videos[camera];
-            if (!current || !current.getAttribute('src') || current.error || current.readyState >= 2) return;
+            const current = getVideo();
+            if (!current || !(current.getAttribute('src') || current.dataset?.hlsSrc) || current.error || current.readyState >= 2) return;
             box.classList.add('stream-loading');
             choice?.classList.add('loading');
             choice?.setAttribute('aria-busy', 'true');
@@ -424,7 +432,7 @@ function watchPlayerLoading() {
         choice?.setAttribute('aria-busy', 'false');
       }
     }
-    for (const video of [player.videos[camera], player.spares[camera]])
+    for (const video of [initialVideo, spare].filter(Boolean))
       for (const event of ['loadstart', 'waiting', 'playing', 'loadeddata', 'canplay', 'error', 'emptied']) video.addEventListener(event, update);
     update();
   }

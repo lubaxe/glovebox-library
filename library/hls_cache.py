@@ -1,6 +1,9 @@
 """Lossless on-demand HLS (fMP4) virtual stitching and clip export helpers."""
 import bisect
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -16,9 +19,65 @@ except ModuleNotFoundError:
     from library.playback_cache import source_key
 
 
-MAX_HLS_CACHE_BYTES = int(os.environ.get('HLS_CACHE_MAX_BYTES', str(2 * 1024 * 1024 * 1024)))
+MAX_HLS_CACHE_BYTES = int(os.environ.get('HLS_CACHE_MAX_BYTES', str(8 * 1024 * 1024 * 1024)))
+VAAPI_DEVICE = os.environ.get('VAAPI_DEVICE', '/dev/dri/renderD128')
+TRANSCODE_HW = os.environ.get('TRANSCODE_HW', 'auto').strip().lower()
+HLS_SEGMENT_SECONDS = 4.0
+CAMERA_ORDER = ('front', 'back', 'left_repeater', 'right_repeater', 'left_pillar', 'right_pillar')
 _duration_cache = {}
 _duration_lock = threading.Lock()
+_hw_lock = threading.Lock()
+_hw_encoder = None
+_transcode_slots = threading.BoundedSemaphore(2)
+
+
+def detect_hw_encoder():
+    """Probe hardware H.264 encoder availability once per process."""
+    global _hw_encoder
+    with _hw_lock:
+        if _hw_encoder is not None:
+            return _hw_encoder
+        if TRANSCODE_HW in {'none', 'off', '0', 'software'}:
+            _hw_encoder = 'software'
+            return _hw_encoder
+        if os.path.exists(VAAPI_DEVICE):
+            try:
+                res = subprocess.run(
+                    ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                     '-vaapi_device', VAAPI_DEVICE,
+                     '-f', 'lavfi', '-i', 'color=c=black:s=128x128:d=0.1:r=24',
+                     '-vf', 'format=nv12,hwupload',
+                     '-c:v', 'h264_vaapi', '-profile:v', 'main', '-bf', '0',
+                     '-rc_mode', 'CQP', '-qp', '26',
+                     '-frames:v', '1', '-f', 'null', '-'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8
+                )
+                if res.returncode == 0:
+                    _hw_encoder = 'vaapi'
+                    return _hw_encoder
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _hw_encoder = 'software'
+        return _hw_encoder
+
+
+def _encoder_args(hw, width_bitrate_mbps, maxrate_mbps, fps=24, qp=26):
+    gop = fps * 2
+    br = f'{width_bitrate_mbps}k'
+    mr = f'{maxrate_mbps}k'
+    bs = f'{maxrate_mbps * 2}k'
+    if hw == 'vaapi':
+        # Debian main's free intel-media-va-driver supports CQP on UHD GPUs (no VBR/CBR).
+        return [
+            '-c:v', 'h264_vaapi', '-profile:v', 'main', '-level', '40',
+            '-bf', '0', '-g', str(gop),
+            '-rc_mode', 'CQP', '-qp', str(qp),
+        ]
+    return [
+        '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'main', '-level', '4.0',
+        '-bf', '0', '-g', str(gop), '-keyint_min', str(gop), '-sc_threshold', '0',
+        '-b:v', br, '-maxrate', mr, '-bufsize', bs, '-pix_fmt', 'yuv420p',
+    ]
 
 
 def mp4_duration(path, fallback=60.0):
@@ -145,27 +204,285 @@ def _split_fmp4(source_path, init_dest, seg_dest):
                 out.write(chunk)
 
 
+def _read_video_timescale(init_path):
+    """Read the video track mdhd timescale from an fMP4 init segment."""
+    try:
+        data = init_path.read_bytes()
+    except OSError:
+        return None
+    size = len(data)
+
+    def iter_boxes(start, end):
+        pos = start
+        while pos + 8 <= end:
+            bsz = struct.unpack('>I', data[pos:pos + 4])[0]
+            btyp = data[pos + 4:pos + 8]
+            hsz = 8
+            if bsz == 1 and pos + 16 <= end:
+                bsz = struct.unpack('>Q', data[pos + 8:pos + 16])[0]
+                hsz = 16
+            elif bsz == 0:
+                bsz = end - pos
+            if bsz < hsz or pos + bsz > end:
+                return
+            yield btyp, pos + hsz, pos + bsz
+            pos += bsz
+
+    for t1, s1, e1 in iter_boxes(0, size):
+        if t1 != b'moov':
+            continue
+        for t2, s2, e2 in iter_boxes(s1, e1):
+            if t2 != b'trak':
+                continue
+            for t3, s3, e3 in iter_boxes(s2, e2):
+                if t3 != b'mdia':
+                    continue
+                timescale = None
+                is_video = False
+                for t4, s4, e4 in iter_boxes(s3, e3):
+                    if t4 == b'mdhd' and e4 - s4 >= 16:
+                        ver = data[s4]
+                        if ver == 0 and e4 - s4 >= 16:
+                            timescale = struct.unpack('>I', data[s4 + 12:s4 + 16])[0]
+                        elif ver == 1 and e4 - s4 >= 24:
+                            timescale = struct.unpack('>I', data[s4 + 20:s4 + 24])[0]
+                    elif t4 == b'hdlr' and e4 - s4 >= 12:
+                        if data[s4 + 8:s4 + 12] == b'vide':
+                            is_video = True
+                if is_video and timescale and timescale > 0:
+                    return timescale
+    return None
+
+
+def _parse_moof_base_time(handle, start, end):
+    """Extract baseMediaDecodeTime from moof/traf/tfdt if present."""
+    pos = start
+    while pos + 8 <= end:
+        handle.seek(pos)
+        hdr = handle.read(8)
+        if len(hdr) < 8:
+            return None
+        bsz, btyp = struct.unpack('>I4s', hdr)
+        hsz = 8
+        if bsz == 1:
+            ext = handle.read(8)
+            if len(ext) < 8:
+                return None
+            bsz = struct.unpack('>Q', ext)[0]
+            hsz = 16
+        elif bsz == 0:
+            bsz = end - pos
+        if bsz < hsz or pos + bsz > end:
+            return None
+        if btyp == b'traf':
+            tpos = pos + hsz
+            tend = pos + bsz
+            while tpos + 8 <= tend:
+                handle.seek(tpos)
+                thdr = handle.read(8)
+                if len(thdr) < 8:
+                    break
+                tsz, ttyp = struct.unpack('>I4s', thdr)
+                thsz = 8
+                if tsz == 1:
+                    text = handle.read(8)
+                    if len(text) < 8:
+                        break
+                    tsz = struct.unpack('>Q', text)[0]
+                    thsz = 16
+                elif tsz == 0:
+                    tsz = tend - tpos
+                if tsz < thsz or tpos + tsz > tend:
+                    break
+                if ttyp == b'tfdt':
+                    handle.seek(tpos + thsz)
+                    body = handle.read(12)
+                    if len(body) >= 8:
+                        ver = body[0]
+                        if ver == 0:
+                            return struct.unpack('>I', body[4:8])[0]
+                        if ver == 1 and len(body) >= 12:
+                            return struct.unpack('>Q', body[4:12])[0]
+                    return None
+                tpos += tsz
+        pos += bsz
+    return None
+
+
+def _build_byteranges(init_path, seg_path, total_duration=None, target_seconds=HLS_SEGMENT_SECONDS):
+    """Group consecutive moof+mdat fragments into ~4s byte-range HLS segments."""
+    try:
+        size = seg_path.stat().st_size
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    timescale = _read_video_timescale(init_path)
+    frags = []
+    try:
+        with seg_path.open('rb') as handle:
+            pos = 0
+            cur_start = None
+            cur_time = None
+            while pos + 8 <= size:
+                handle.seek(pos)
+                hdr = handle.read(8)
+                if len(hdr) < 8:
+                    break
+                bsz, btyp = struct.unpack('>I4s', hdr)
+                hsz = 8
+                if bsz == 1:
+                    ext = handle.read(8)
+                    if len(ext) < 8:
+                        break
+                    bsz = struct.unpack('>Q', ext)[0]
+                    hsz = 16
+                elif bsz == 0:
+                    bsz = size - pos
+                if bsz < hsz or pos + bsz > size:
+                    break
+                if btyp == b'moof':
+                    if cur_start is not None:
+                        frags.append((cur_start, pos - cur_start, cur_time))
+                    cur_start = pos
+                    cur_time = _parse_moof_base_time(handle, pos + hsz, pos + bsz) if timescale else None
+                pos += bsz
+            if cur_start is not None and size > cur_start:
+                frags.append((cur_start, size - cur_start, cur_time))
+    except OSError:
+        return None
+    if len(frags) < 2:
+        return None
+    # Convert fragment timestamps to seconds; fall back to uniform spacing if tfdt missing.
+    have_times = bool(timescale) and all(t is not None for _, _, t in frags)
+    if have_times:
+        t0 = frags[0][2]
+        starts = [(t - t0) / timescale for _, _, t in frags]
+        # Guard against non-monotonic timestamps inside a fragment table.
+        if any(starts[i] < starts[i - 1] for i in range(1, len(starts))):
+            have_times = False
+    if not have_times:
+        if not total_duration or total_duration <= 0:
+            return None
+        step = total_duration / len(frags)
+        starts = [i * step for i in range(len(frags))]
+    if not total_duration or total_duration <= starts[-1]:
+        avg = (starts[-1] - starts[0]) / max(1, len(starts) - 1) if len(starts) > 1 else 0.5
+        total_duration = starts[-1] + max(0.25, avg)
+
+    grouped = []
+    g_start_off = frags[0][0]
+    g_end_off = frags[0][0] + frags[0][1]
+    g_start_t = starts[0]
+    for i in range(1, len(frags)):
+        frag_off, frag_len, _ = frags[i]
+        frag_t = starts[i]
+        if frag_t - g_start_t >= target_seconds:
+            dur = round(max(0.1, frag_t - g_start_t), 3)
+            grouped.append({'offset': g_start_off, 'length': g_end_off - g_start_off, 'duration': dur})
+            g_start_off = frag_off
+            g_start_t = frag_t
+        g_end_off = frag_off + frag_len
+    last_dur = round(max(0.1, total_duration - g_start_t), 3)
+    grouped.append({'offset': g_start_off, 'length': g_end_off - g_start_off, 'duration': last_dur})
+    return grouped
+
+
+def _write_json_atomic(path, value):
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix='.pending.json')
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(value, handle, separators=(',', ':'))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _read_ranges(ranges_path):
+    try:
+        data = json.loads(ranges_path.read_text(encoding='utf-8'))
+        if isinstance(data, list) and data and all(
+            isinstance(r, dict) and 'offset' in r and 'length' in r and 'duration' in r for r in data
+        ):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def grid_cache_key(camera_paths, profile='grid-mobile'):
+    """Compute a stable cache key for a minute's 3x2 grid mosaic."""
+    parts = [profile]
+    for cam in CAMERA_ORDER:
+        p = camera_paths.get(cam)
+        parts.append(f'{cam}:{source_key(p)}' if p is not None else f'{cam}:none')
+    return 'grid-' + hashlib.sha256('|'.join(parts).encode()).hexdigest()
+
+
+def profile_cache_key(path, profile='original'):
+    base = source_key(path)
+    if profile == 'original':
+        return base
+    return hashlib.sha256(f'{profile}|{base}'.encode()).hexdigest()
+
+
 class HlsCache:
-    """Thread-safe, LRU-pruned disk cache of lossless fMP4 HLS segments."""
+    """Thread-safe, LRU-pruned disk cache of fMP4 HLS segments and byte-range maps."""
 
     def __init__(self, max_bytes=MAX_HLS_CACHE_BYTES):
         self.max_bytes = max_bytes
         self.locks = [threading.Lock() for _ in range(32)]
         self.prune_lock = threading.Lock()
         self.last_prune = 0.0
+        self.touch_lock = threading.Lock()
+        self.touch_at = {}
+        self.warm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='hls-warm')
+        self.warm_lock = threading.Lock()
+        self.warm_queued = set()
 
-    def ensure_segment(self, path, directory):
+    def _paths_for(self, directory, key):
+        return (
+            directory / f'{key}.init.mp4',
+            directory / f'{key}.m4s',
+            directory / f'{key}.ranges.json',
+        )
+
+    def cached_ranges(self, key, directory):
         directory = Path(directory)
-        key = source_key(path)
-        init_path = directory / f'{key}.init.mp4'
-        seg_path = directory / f'{key}.m4s'
+        init_path, seg_path, ranges_path = self._paths_for(directory, key)
+        if not (init_path.is_file() and seg_path.is_file()):
+            return None
+        ranges = _read_ranges(ranges_path)
+        if ranges is not None:
+            return ranges
+        # Backfill byte-range index for legacy cached segments without re-remuxing.
+        ranges = _build_byteranges(init_path, seg_path)
+        if ranges:
+            try:
+                _write_json_atomic(ranges_path, ranges)
+            except OSError:
+                pass
+        return ranges
+
+    def is_cached(self, key, directory):
+        init_path, seg_path, _ = self._paths_for(Path(directory), key)
+        return init_path.is_file() and seg_path.is_file()
+
+    def _lock_for(self, key):
+        return self.locks[hashlib.sha256(key.encode()).digest()[0] % len(self.locks)]
+
+    def ensure_segment(self, path, directory, profile='original'):
+        directory = Path(directory)
+        key = profile_cache_key(path, profile)
+        init_path, seg_path, ranges_path = self._paths_for(directory, key)
         if init_path.is_file() and seg_path.is_file():
-            self._touch(init_path, seg_path)
+            self._touch(init_path, seg_path, ranges_path)
             return init_path, seg_path
-        lock = self.locks[int(key[:8], 16) % len(self.locks)]
+        lock = self._lock_for(key)
         with lock:
             if init_path.is_file() and seg_path.is_file():
-                self._touch(init_path, seg_path)
+                self._touch(init_path, seg_path, ranges_path)
                 return init_path, seg_path
             directory.mkdir(parents=True, exist_ok=True)
             fd_raw, name_raw = tempfile.mkstemp(dir=directory, suffix='.pending.fmp4')
@@ -176,19 +493,50 @@ class HlsCache:
             os.close(fd_seg)
             raw_tmp, init_tmp, seg_tmp = Path(name_raw), Path(name_init), Path(name_seg)
             try:
-                subprocess.run(
-                    ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
-                     '-i', str(path), '-c', 'copy', '-an', '-sn', '-dn',
-                     '-movflags', 'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
-                     '-f', 'mp4', '-y', str(raw_tmp)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    timeout=30, check=True
-                )
-                if source_key(path) != key:
-                    raise OSError('Source changed during HLS remux')
+                src_check = source_key(path)
+                if profile == 'original':
+                    cmd = [
+                        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                        '-i', str(path), '-c', 'copy', '-an', '-sn', '-dn',
+                        '-movflags', 'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
+                        '-f', 'mp4', '-y', str(raw_tmp),
+                    ]
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, check=True)
+                else:
+                    hw = detect_hw_encoder()
+                    # mobile: max 1280px wide, 24fps, ~2.4 Mbps H.264 (huge win on iOS)
+                    with _transcode_slots:
+                        if hw == 'vaapi':
+                            cmd = [
+                                'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                                '-vaapi_device', VAAPI_DEVICE,
+                                '-i', str(path), '-an', '-sn', '-dn',
+                                '-vf', "fps=24,scale='min(1280,iw)':-2,format=nv12,hwupload",
+                                *_encoder_args('vaapi', 2400, 3500, fps=24, qp=24),
+                                '-movflags', 'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
+                                '-f', 'mp4', '-y', str(raw_tmp),
+                            ]
+                        else:
+                            cmd = [
+                                'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                                '-i', str(path), '-an', '-sn', '-dn',
+                                '-vf', "fps=24,scale='min(1280,iw)':-2",
+                                *_encoder_args('software', 2200, 3200, fps=24),
+                                '-movflags', 'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
+                                '-f', 'mp4', '-y', str(raw_tmp),
+                            ]
+                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=90, check=True)
+                if source_key(path) != src_check:
+                    raise OSError('Source changed during HLS generation')
                 _split_fmp4(raw_tmp, init_tmp, seg_tmp)
+                ranges = _build_byteranges(init_tmp, seg_tmp, total_duration=mp4_duration(path))
                 os.replace(init_tmp, init_path)
                 os.replace(seg_tmp, seg_path)
+                if ranges:
+                    try:
+                        _write_json_atomic(ranges_path, ranges)
+                    except OSError:
+                        pass
             finally:
                 raw_tmp.unlink(missing_ok=True)
                 init_tmp.unlink(missing_ok=True)
@@ -196,9 +544,143 @@ class HlsCache:
         self._maybe_prune(directory)
         return init_path, seg_path
 
+    def ensure_grid_segment(self, camera_paths, directory, profile='grid-mobile'):
+        """Composite up to 6 cameras into one H.264 fMP4 stream (1 decoder on iOS!)."""
+        directory = Path(directory)
+        key = grid_cache_key(camera_paths, profile)
+        init_path, seg_path, ranges_path = self._paths_for(directory, key)
+        if init_path.is_file() and seg_path.is_file():
+            self._touch(init_path, seg_path, ranges_path)
+            return init_path, seg_path, key
+        lock = self._lock_for(key)
+        with lock:
+            if init_path.is_file() and seg_path.is_file():
+                self._touch(init_path, seg_path, ranges_path)
+                return init_path, seg_path, key
+            present = [camera_paths[c] for c in CAMERA_ORDER if c in camera_paths]
+            if not present:
+                raise ValueError('No cameras available for grid segment')
+            sample_path = camera_paths.get('front') or present[0]
+            dur = mp4_duration(sample_path)
+            # Tile geometry matches Tesla's ~1.54:1 aspect ratio with even dimensions.
+            if profile == 'grid-hd':
+                tw, th, br, mr, qp = 640, 416, 4500, 6000, 26
+            else:
+                tw, th, br, mr, qp = 480, 312, 2600, 3600, 27
+            directory.mkdir(parents=True, exist_ok=True)
+            fd_raw, name_raw = tempfile.mkstemp(dir=directory, suffix='.pending.fmp4')
+            os.close(fd_raw)
+            fd_init, name_init = tempfile.mkstemp(dir=directory, suffix='.pending.init')
+            os.close(fd_init)
+            fd_seg, name_seg = tempfile.mkstemp(dir=directory, suffix='.pending.m4s')
+            os.close(fd_seg)
+            raw_tmp, init_tmp, seg_tmp = Path(name_raw), Path(name_init), Path(name_seg)
+            try:
+                hw = detect_hw_encoder()
+                cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin']
+                if hw == 'vaapi':
+                    cmd += ['-vaapi_device', VAAPI_DEVICE]
+                filter_parts = []
+                in_idx = 0
+                for slot, cam in enumerate(CAMERA_ORDER):
+                    p = camera_paths.get(cam)
+                    if p is None:
+                        filter_parts.append(f'color=c=0x0a0c10:s={tw}x{th}:d={dur:.3f}:r=24[v{slot}]')
+                    else:
+                        cmd += ['-i', str(p)]
+                        filter_parts.append(
+                            f'[{in_idx}:v]fps=24,scale={tw}:{th}:force_original_aspect_ratio=decrease,'
+                            f'pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=0x0a0c10,setsar=1[v{slot}]'
+                        )
+                        in_idx += 1
+                stack = (
+                    '[v0][v1][v2][v3][v4][v5]xstack=inputs=6:'
+                    'layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0'
+                )
+                if hw == 'vaapi':
+                    filter_parts.append(f'{stack},format=nv12,hwupload[out]')
+                else:
+                    filter_parts.append(f'{stack}[out]')
+                cmd += [
+                    '-filter_complex', ';'.join(filter_parts),
+                    '-map', '[out]', '-t', f'{dur:.3f}', '-an', '-sn', '-dn',
+                    *_encoder_args(hw, br, mr, fps=24, qp=qp),
+                    '-movflags', 'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
+                    '-f', 'mp4', '-y', str(raw_tmp),
+                ]
+                with _transcode_slots:
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180, check=True)
+                _split_fmp4(raw_tmp, init_tmp, seg_tmp)
+                ranges = _build_byteranges(init_tmp, seg_tmp, total_duration=dur)
+                os.replace(init_tmp, init_path)
+                os.replace(seg_tmp, seg_path)
+                if ranges:
+                    try:
+                        _write_json_atomic(ranges_path, ranges)
+                    except OSError:
+                        pass
+            finally:
+                raw_tmp.unlink(missing_ok=True)
+                init_tmp.unlink(missing_ok=True)
+                seg_tmp.unlink(missing_ok=True)
+        self._maybe_prune(directory)
+        return init_path, seg_path, key
+
+    def warm_segment(self, path, directory, profile='original'):
+        try:
+            key = profile_cache_key(path, profile)
+        except OSError:
+            return
+        if self.is_cached(key, directory):
+            return
+        with self.warm_lock:
+            if key in self.warm_queued or len(self.warm_queued) >= 16:
+                return
+            self.warm_queued.add(key)
+
+        def run():
+            try:
+                self.ensure_segment(path, directory, profile=profile)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            finally:
+                with self.warm_lock:
+                    self.warm_queued.discard(key)
+
+        self.warm_pool.submit(run)
+
+    def warm_grid_segment(self, camera_paths, directory, profile='grid-mobile'):
+        try:
+            key = grid_cache_key(camera_paths, profile)
+        except OSError:
+            return
+        if self.is_cached(key, directory):
+            return
+        with self.warm_lock:
+            if key in self.warm_queued or len(self.warm_queued) >= 16:
+                return
+            self.warm_queued.add(key)
+
+        def run():
+            try:
+                self.ensure_grid_segment(camera_paths, directory, profile=profile)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            finally:
+                with self.warm_lock:
+                    self.warm_queued.discard(key)
+
+        self.warm_pool.submit(run)
+
     def _touch(self, *paths):
         now = time.time()
-        for p in paths:
+        with self.touch_lock:
+            if len(self.touch_at) > 4096:
+                self.touch_at.clear()
+            todo = [p for p in paths if now - self.touch_at.get(p, 0) > 60]
+            for p in todo:
+                self.touch_at[p] = now
+        for p in todo:
             try:
                 os.utime(p, (now, now))
             except OSError:
@@ -215,7 +697,7 @@ class HlsCache:
             entries = []
             total = 0
             for p in directory.iterdir():
-                if not p.is_file() or p.name.endswith('.pending.fmp4') or '.pending.' in p.name:
+                if not p.is_file() or '.pending.' in p.name:
                     continue
                 try:
                     st = p.stat()

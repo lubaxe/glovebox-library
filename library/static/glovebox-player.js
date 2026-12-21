@@ -88,14 +88,22 @@ const telemetryURL = (file) => '/api/telemetry/' + encodeURIComponent(file.snaps
 const clipBytes = clips => clips.reduce((n, c) => n + Object.values(c.cameras).reduce((m, f) => m + f.size, 0), 0);
 function mediaURL(file, download) { return file.url + (download ? '?download=1' : '?layout=3'); }
 
+const isIOS = typeof navigator !== 'undefined' && (
+  /iP(hone|ad|od)/.test(navigator.userAgent || '') ||
+  (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1)
+);
+
 const player = {
   clips: [],
   i: 0,
   cams: [],
   videos: {},
+  spares: {},
+  gridProxyVideo: null,
   master: null,
   playing: false,
   speed: 1,
+  quality: 'auto',
   scrubbing: false,
   seekTarget: null,
   seekListeners: [],
@@ -138,9 +146,12 @@ const player = {
     this.zipURL = zipURL;
     this.speedUnit = 'mph';
     this.hudVisible = true;
+    this.quality = 'auto';
     try {
       this.speedUnit = localStorage.getItem('glovebox-speed-unit') === 'kmh' ? 'kmh' : 'mph';
       this.hudVisible = localStorage.getItem('glovebox-hud-visible') !== '0';
+      const savedQ = localStorage.getItem('glovebox-quality');
+      if (savedQ === 'mobile' || savedQ === 'original' || savedQ === 'auto') this.quality = savedQ;
     } catch { /* Optional preference. */ }
     this.applyHudVisibility();
 
@@ -149,7 +160,23 @@ const player = {
     this.cams = CAMERA_ORDER.slice();
     this.videos = {};
     this.spares = {};
+    this.gridProxyVideo = null;
     this.prepared = null;
+
+    // Detect HLS support BEFORE creating DOM <video> nodes so we skip allocating
+    // 6 unused spare <video> elements in HLS mode (saves WebKit memory on iOS).
+    const probeEl = el('video');
+    const hasNativeHls = typeof probeEl?.canPlayType === 'function' && Boolean(probeEl.canPlayType('application/vnd.apple.mpegurl'));
+    const hasHlsJs = typeof window !== 'undefined' && typeof window.Hls === 'function' && window.Hls.isSupported();
+    const firstSnap = Object.values(clips[0]?.cameras || {})[0]?.snapshot;
+    const uniformCameras = clips.length > 0 && this.cams.every((cam) => {
+      const present = clips.filter((c) => Boolean(c.cameras[cam])).length;
+      return present === 0 || present === clips.length;
+    });
+    this.hlsMode = Boolean((hasNativeHls || hasHlsJs) && firstSnap && uniformCameras);
+    this.hlsNative = hasNativeHls;
+    this.hlsSnapshot = firstSnap || null;
+
     $('#cams').style.setProperty('--camera-columns', Math.min(3, this.cams.length));
     $('#cams').style.setProperty('--camera-rows', Math.ceil(this.cams.length / 3));
     $('#cams').style.setProperty('--camera-mobile-columns', Math.min(2, this.cams.length));
@@ -158,12 +185,13 @@ const player = {
     const video = (cam) => {
       const v = el('video', { muted: true, playsinline: true, preload: 'auto' });
       v.muted = true;
+      v.setAttribute('webkit-playsinline', '');
       v.addEventListener('timeupdate', () => this.onTime(v));
       v.addEventListener('ended', () => this.onEnded(v));
       v.addEventListener('loadedmetadata', () => { v.playbackRate = this.speed; });
-      v.addEventListener('loadeddata', () => this.videos[cam] === v && this.drawThumbnails(true));
+      v.addEventListener('loadeddata', () => (this.videos[cam] === v || (cam === 'grid' && this.gridProxyVideo === v)) && this.drawThumbnails(true));
       v.addEventListener('seeked', () => {
-        if (this.videos[cam] !== v) return;
+        if (this.videos[cam] !== v && !(cam === 'grid' && this.gridProxyVideo === v)) return;
         this.finishCameraSeek(v);
         this.drawThumbnails(true);
       });
@@ -171,14 +199,26 @@ const player = {
       return v;
     };
 
-    $('#cams').replaceChildren(...this.cams.map((cam) => {
+    const camBoxes = this.cams.map((cam) => {
       this.videos[cam] = video(cam);
-      this.spares[cam] = video(cam);
-      this.spares[cam].classList.add('spare');
       this.scrubCanvases[cam] = el('canvas', { class: 'scrub-frame', width: '240', height: '136', hidden: true, 'aria-hidden': 'true' });
-      return el('div', { class: 'cam', 'data-cam': cam, onclick: () => this.onStageCamClick(cam) },
-        this.videos[cam], this.spares[cam], this.scrubCanvases[cam], el('span', { class: 'label' }, CAMERA_NAMES[cam] || cam));
-    }));
+      const children = [this.videos[cam]];
+      if (!this.hlsMode) {
+        this.spares[cam] = video(cam);
+        this.spares[cam].classList.add('spare');
+        children.push(this.spares[cam]);
+      }
+      children.push(this.scrubCanvases[cam], el('span', { class: 'label' }, CAMERA_NAMES[cam] || cam));
+      return el('div', { class: 'cam', 'data-cam': cam, onclick: () => this.onStageCamClick(cam) }, ...children);
+    });
+    if (this.hlsMode) {
+      this.gridProxyVideo = video('grid');
+      camBoxes.push(el('div', {
+        class: 'cam grid-proxy-cam', 'data-cam': 'grid',
+        onclick: (event) => this.onGridProxyClick(event),
+      }, this.gridProxyVideo));
+    }
+    $('#cams').replaceChildren(...camBoxes);
     this.buildCameraRail();
 
     // Auto-hide chrome when playing and pointer is idle
@@ -219,20 +259,15 @@ const player = {
     $('#speed').value = String(this.speed);
     $('#speed').addEventListener('change', (e) => {
       this.speed = Number(e.target.value);
-      for (const v of [...Object.values(this.videos), ...Object.values(this.spares)]) v.playbackRate = this.speed;
+      for (const v of [...Object.values(this.videos), ...Object.values(this.spares), ...(this.gridProxyVideo ? [this.gridProxyVideo] : [])]) {
+        v.playbackRate = this.speed;
+      }
     });
-
-    const probe = this.videos[this.cams[0]];
-    const hasNativeHls = typeof probe?.canPlayType === 'function' && Boolean(probe.canPlayType('application/vnd.apple.mpegurl'));
-    const hasHlsJs = typeof window !== 'undefined' && typeof window.Hls === 'function' && window.Hls.isSupported();
-    const firstSnap = Object.values(clips[0]?.cameras || {})[0]?.snapshot;
-    const uniformCameras = clips.length > 0 && this.cams.every((cam) => {
-      const present = clips.filter((c) => Boolean(c.cameras[cam])).length;
-      return present === 0 || present === clips.length;
-    });
-    this.hlsMode = Boolean((hasNativeHls || hasHlsJs) && firstSnap && uniformCameras);
-    this.hlsNative = hasNativeHls;
-    this.hlsSnapshot = firstSnap || null;
+    const qualityEl = $('#quality');
+    if (qualityEl) {
+      qualityEl.value = this.quality;
+      qualityEl.addEventListener('change', (e) => this.setQuality(e.target.value));
+    }
 
     if (this.hlsMode) {
       let cursor = 0;
@@ -561,15 +596,76 @@ const player = {
     }
   },
 
+  onGridProxyClick(event) {
+    const v = this.gridProxyVideo;
+    if (!v) return;
+    const rect = v.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    // Map click inside the letterboxed 3x2 composite video (aspect ~1920/832 = 2.308) to the clicked camera.
+    const videoAspect = (v.videoWidth && v.videoHeight) ? (v.videoWidth / v.videoHeight) : (3 * 480) / (2 * 312);
+    const boxAspect = rect.width / rect.height;
+    let drawW = rect.width, drawH = rect.height, offX = 0, offY = 0;
+    if (boxAspect > videoAspect) {
+      drawW = rect.height * videoAspect;
+      offX = (rect.width - drawW) / 2;
+    } else {
+      drawH = rect.width / videoAspect;
+      offY = (rect.height - drawH) / 2;
+    }
+    const relX = (event.clientX - rect.left - offX) / drawW;
+    const relY = (event.clientY - rect.top - offY) / drawH;
+    if (relX < 0 || relX >= 1 || relY < 0 || relY >= 1) return;
+    const col = Math.min(2, Math.floor(relX * 3));
+    const row = Math.min(1, Math.floor(relY * 2));
+    const cam = this.cams[row * 3 + col];
+    if (cam) this.focus(cam);
+  },
+
+  effectiveCameraQuality() {
+    if (this.quality === 'mobile') return 'mobile';
+    if (this.quality === 'original') return 'original';
+    return isIOS ? 'mobile' : 'original';
+  },
+
+  effectiveGridQuality() {
+    if (this.quality === 'mobile') return 'mobile';
+    return isIOS ? 'mobile' : 'hd';
+  },
+
+  useGridProxy() {
+    return Boolean(this.hlsMode && this.gridProxyVideo && this.selectedCamera === 'grid' && this.quality !== 'original');
+  },
+
+  setQuality(next) {
+    if (next !== 'auto' && next !== 'mobile' && next !== 'original') return;
+    this.quality = next;
+    try { localStorage.setItem('glovebox-quality', next); } catch { /* Optional preference. */ }
+    if (!this.clips.length || !this.hlsMode) return;
+    // Tear down active HLS attachments so focus() re-attaches with the new profile at the same timestamp.
+    const at = this.position();
+    const wasPlaying = this.playing;
+    const cam = this.selectedCamera;
+    this.detachAllHls();
+    this.hlsInitialized = true;
+    for (const v of [...Object.values(this.videos), ...(this.gridProxyVideo ? [this.gridProxyVideo] : [])]) unload(v);
+    this.focus(cam, at, wasPlaying);
+  },
+
   hlsURL(cam) {
     if (!this.hlsSnapshot) return null;
-    return `/api/hls/${encodeURIComponent(this.hlsSnapshot)}/${encodeURIComponent(cam)}/index.m3u8`;
+    if (cam === 'grid') {
+      const gq = this.effectiveGridQuality();
+      return `/api/hls-grid/${encodeURIComponent(this.hlsSnapshot)}/index.m3u8?quality=${encodeURIComponent(gq)}`;
+    }
+    const q = this.effectiveCameraQuality();
+    const qParam = q !== 'original' ? `?quality=${encodeURIComponent(q)}` : '';
+    return `/api/hls/${encodeURIComponent(this.hlsSnapshot)}/${encodeURIComponent(cam)}/index.m3u8${qParam}`;
   },
 
   attachHls(cam, video, seekTo = null, autoplay = false) {
     this.detachHls(cam);
     const url = this.hlsURL(cam);
-    if (!url) return;
+    if (!url || !video) return;
     video.preload = 'auto';
     video.playbackRate = this.speed;
     video.dataset.hlsSrc = url;
@@ -578,7 +674,8 @@ const player = {
       if (seekTo !== null && Number.isFinite(seekTo) && Math.abs(video.currentTime - seekTo) > 0.15) {
         video.currentTime = seekTo;
       }
-      if (autoplay && this.playing && this.neededCameras().includes(cam)) {
+      const wanted = cam === 'grid' ? this.useGridProxy() : (!this.useGridProxy() && this.neededCameras().includes(cam));
+      if (autoplay && this.playing && wanted) {
         video.play().catch(() => {});
       }
     };
@@ -588,9 +685,9 @@ const player = {
       else video.addEventListener('loadedmetadata', onReady, { once: true });
     } else if (typeof window !== 'undefined' && typeof window.Hls === 'function' && window.Hls.isSupported()) {
       const hls = new window.Hls({
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        backBufferLength: 15,
+        maxBufferLength: 20,
+        maxMaxBufferLength: 40,
+        backBufferLength: 10,
         enableWorker: true,
       });
       this.hlsInstances[cam] = hls;
@@ -611,7 +708,7 @@ const player = {
       try { hls.destroy(); } catch {}
       delete this.hlsInstances[cam];
     }
-    const v = this.videos?.[cam];
+    const v = cam === 'grid' ? this.gridProxyVideo : this.videos?.[cam];
     if (v) delete v.dataset.hlsSrc;
   },
 
@@ -662,15 +759,27 @@ const player = {
     if (this.hlsMode) {
       this.hlsInitialized = true;
       const startSec = this.offsets[i] || 0;
-      for (const cam of this.cams) {
-        const v = this.videos[cam];
-        const box = v.parentElement;
-        const file = clip.cameras[cam];
-        const want = needed.has(cam) && file;
-        if (want) this.attachHls(cam, v, startSec > 0 ? startSec : null, autoplay);
-        else { this.detachHls(cam); unload(v); }
-        unload(this.spares[cam]);
-        box.classList.toggle('missing', !file);
+      const useProxy = this.useGridProxy();
+      $('#cams')?.classList?.toggle('grid-proxy', useProxy);
+      if (useProxy) {
+        for (const cam of this.cams) {
+          this.detachHls(cam);
+          unload(this.videos[cam]);
+          this.videos[cam].parentElement.classList.toggle('missing', !clip.cameras[cam]);
+        }
+        this.attachHls('grid', this.gridProxyVideo, startSec > 0 ? startSec : null, autoplay);
+      } else {
+        if (this.gridProxyVideo) { this.detachHls('grid'); unload(this.gridProxyVideo); }
+        for (const cam of this.cams) {
+          const v = this.videos[cam];
+          const box = v.parentElement;
+          const file = clip.cameras[cam];
+          const want = needed.has(cam) && file;
+          if (want) this.attachHls(cam, v, startSec > 0 ? startSec : null, autoplay);
+          else { this.detachHls(cam); unload(v); }
+          if (this.spares[cam]) unload(this.spares[cam]);
+          box.classList.toggle('missing', !file);
+        }
       }
     } else {
       for (const cam of this.cams) {
@@ -747,6 +856,10 @@ const player = {
   },
 
   active() {
+    if (this.useGridProxy()) {
+      return (this.gridProxyVideo && (this.gridProxyVideo.getAttribute('src') || this.gridProxyVideo.dataset?.hlsSrc))
+        ? [this.gridProxyVideo] : [];
+    }
     const needed = this.neededCameras();
     const loaded = needed.map((c) => this.videos[c]).filter((v) => v && (v.getAttribute('src') || v.dataset?.hlsSrc));
     const main = this.videos[this.selectedCamera];
@@ -764,7 +877,8 @@ const player = {
     this.setPlayIcon('pause');
     this.scheduleChromeHide();
     const active = this.active();
-    for (const v of Object.values(this.videos)) if (!active.includes(v)) v.pause();
+    const allVideos = [...Object.values(this.videos), ...(this.gridProxyVideo ? [this.gridProxyVideo] : [])];
+    for (const v of allVideos) if (!active.includes(v)) v.pause();
     for (const v of active) {
       v.playbackRate = this.speed;
       v.play().catch((e) => {
@@ -784,7 +898,7 @@ const player = {
     clearTimeout(this.seekPlayTimer);
     this.setPlayIcon('play');
     this.wakeChrome();
-    for (const v of Object.values(this.videos)) v.pause();
+    for (const v of [...Object.values(this.videos), ...(this.gridProxyVideo ? [this.gridProxyVideo] : [])]) v.pause();
     if (warm) this.warmPlayback();
   },
 
@@ -812,9 +926,10 @@ const player = {
     this.telemetryController?.abort();
     this.telemetrySamples = [];
     this.playing = false;
-    for (const v of [...Object.values(this.videos), ...Object.values(this.spares || {})]) unload(v);
+    for (const v of [...Object.values(this.videos), ...Object.values(this.spares || {}), ...(this.gridProxyVideo ? [this.gridProxyVideo] : [])]) unload(v);
     this.videos = {};
     this.spares = {};
+    this.gridProxyVideo = null;
     this.prepared = null;
     this.clips = [];
     this.view = null;
@@ -829,6 +944,13 @@ const player = {
       if (other === v || other.readyState < 2 || other.seeking) continue;
       const drift = other.currentTime - v.currentTime;
       const abs = Math.abs(drift);
+      if (this.hlsNative && !v.paused) {
+        // iOS/macOS AVPlayer stalls on frequent fractional playbackRate tweaks over HLS;
+        // only hard-resync if drift grows noticeably large.
+        if (abs > 0.45) other.currentTime = v.currentTime;
+        if (other.playbackRate !== this.speed) other.playbackRate = this.speed;
+        continue;
+      }
       if (v.paused || abs > 0.8) {
         if (abs > 0.1) other.currentTime = v.currentTime;
         if (other.playbackRate !== this.speed) other.playbackRate = this.speed;
@@ -1037,8 +1159,12 @@ const player = {
     const target = this.previewTargets?.get(video);
     if (!target || video.seeking || Math.abs(video.currentTime - target.offset) >= 0.15) return;
     this.previewTargets.delete(video);
-    const canvas = this.scrubCanvases?.[target.camera];
-    if (canvas && !this.scrubbing) canvas.hidden = true;
+    if (target.camera === 'grid') {
+      if (!this.scrubbing) for (const c of Object.values(this.scrubCanvases || {})) c.hidden = true;
+    } else {
+      const canvas = this.scrubCanvases?.[target.camera];
+      if (canvas && !this.scrubbing) canvas.hidden = true;
+    }
     if (video === this.master) {
       this.seekTarget = null;
       if (this.hlsMode) {
@@ -1132,10 +1258,9 @@ const player = {
 
   warmPlayback() {
     if (!this.previewCache || !this.clips.length) return;
-    // In 6-camera grid playback, keep all 6 browser HTTP/1.1 connections
-    // dedicated to the 6 video streams instead of competing with background
-    // scrub/telemetry prefetches. Warming resumes automatically on pause/scrub.
-    if (this.playing && this.selectedCamera === 'grid') return;
+    // In 6-camera raw grid playback, keep all 6 browser HTTP/1.1 connections
+    // dedicated to the 6 video streams. Single-stream grid proxy only uses 1.
+    if (this.playing && this.selectedCamera === 'grid' && !this.useGridProxy()) return;
     const cache = this.previewCache;
     const camera = this.selectedCamera === 'grid' ? 'front' : this.selectedCamera;
     const windowIndices = [this.i, this.i + 1, this.i - 1, this.i + 2]
@@ -1192,7 +1317,7 @@ const player = {
     const videos = this.active();
     this.previewTargets ||= new Map();
     for (const video of videos) {
-      const camera = this.cams.find(camera => this.videos[camera] === video);
+      const camera = video === this.gridProxyVideo ? 'grid' : this.cams.find(camera => this.videos[camera] === video);
       this.previewTargets.set(video, { camera, offset: mediaTarget });
     }
     for (const camera of this.cams) {
@@ -1478,54 +1603,73 @@ const player = {
     link.title = file ? 'Download ' + (CAMERA_NAMES[camera] || camera) + ' camera' : 'Camera was not recorded in this minute';
   },
 
-  focus(camera) {
+  focus(camera, seekOverride = null, playOverride = null) {
     if (camera !== 'grid' && !this.cams.includes(camera)) return;
     this.selectedCamera = camera;
+    const useProxy = this.useGridProxy();
     this.warmPlayback();
     this.view?.classList?.toggle('is-grid', camera === 'grid');
-    $('#cams').classList.toggle('viewer-grid', camera === 'grid');
+    $('#cams').classList.toggle('viewer-grid', camera === 'grid' && !useProxy);
+    $('#cams').classList.toggle('grid-proxy', useProxy);
     for (const box of $('#cams').children) box.classList.toggle('main', box.dataset.cam === camera);
     for (const button of $('#camera-rail').children) button.setAttribute('aria-pressed', String(button.dataset.camera === camera));
     const badge = $('#viewer-camera-badge');
-    if (badge) badge.textContent = camera === 'grid' ? 'All 6 cameras' : (CAMERA_NAMES[camera] || camera);
+    if (badge) badge.textContent = camera === 'grid' ? (useProxy ? 'All 6 (Smooth)' : 'All 6 cameras') : (CAMERA_NAMES[camera] || camera);
     this.updateCameraDownload();
-    if (!this.master) return;
-    const at = this.master.currentTime;
+    if (!this.master && seekOverride === null) return;
+    const at = seekOverride !== null ? seekOverride : (this.master?.currentTime || 0);
+    const shouldPlay = playOverride !== null ? playOverride : this.playing;
     const clip = this.clips[this.i];
     const needed = new Set(this.neededCameras(clip));
     this.stopFrameUpdates();
     this.discardPrepared();
-    for (const cam of this.cams) {
-      const v = this.videos[cam];
-      const file = clip?.cameras?.[cam];
-      if (needed.has(cam) && file) {
-        if (this.hlsMode) {
-          if (!v.dataset?.hlsSrc) {
-            this.attachHls(cam, v, at, this.playing);
+    if (useProxy) {
+      for (const cam of this.cams) {
+        this.detachHls(cam);
+        unload(this.videos[cam]);
+      }
+      if (!this.gridProxyVideo.dataset?.hlsSrc) {
+        this.attachHls('grid', this.gridProxyVideo, at, shouldPlay);
+      } else if (Math.abs(this.gridProxyVideo.currentTime - at) > 0.25) {
+        this.gridProxyVideo.currentTime = at;
+      }
+    } else {
+      if (this.gridProxyVideo) {
+        this.detachHls('grid');
+        unload(this.gridProxyVideo);
+      }
+      for (const cam of this.cams) {
+        const v = this.videos[cam];
+        const file = clip?.cameras?.[cam];
+        if (needed.has(cam) && file) {
+          if (this.hlsMode) {
+            if (!v.dataset?.hlsSrc) {
+              this.attachHls(cam, v, at, shouldPlay);
+            } else if (Math.abs(v.currentTime - at) > 0.25) {
+              v.currentTime = at;
+            }
+          } else if (!v.getAttribute('src')) {
+            v.preload = 'auto';
+            v.src = mediaURL(file);
+            v.playbackRate = this.speed;
+            v.addEventListener('loadedmetadata', () => {
+              if (this.clips[this.i] !== clip || !this.neededCameras(clip).includes(cam)) return;
+              const target = this.master && this.master !== v ? this.master.currentTime : at;
+              if (Math.abs(v.currentTime - target) > 0.15) v.currentTime = target;
+              if (this.playing) v.play().catch(() => {});
+            }, { once: true });
           } else if (Math.abs(v.currentTime - at) > 0.25) {
             v.currentTime = at;
           }
-        } else if (!v.getAttribute('src')) {
-          v.preload = 'auto';
-          v.src = mediaURL(file);
-          v.playbackRate = this.speed;
-          v.addEventListener('loadedmetadata', () => {
-            if (this.clips[this.i] !== clip || !this.neededCameras(clip).includes(cam)) return;
-            const target = this.master && this.master !== v ? this.master.currentTime : at;
-            if (Math.abs(v.currentTime - target) > 0.15) v.currentTime = target;
-            if (this.playing) v.play().catch(() => {});
-          }, { once: true });
-        } else if (Math.abs(v.currentTime - at) > 0.25) {
-          v.currentTime = at;
+        } else {
+          this.detachHls(cam);
+          unload(v);
         }
-      } else {
-        this.detachHls(cam);
-        unload(v);
       }
     }
     this.pickMaster();
-    if (this.playing) this.play();
-    else for (const v of Object.values(this.videos)) v.pause();
+    if (shouldPlay) this.play();
+    else for (const v of [...Object.values(this.videos), ...(this.gridProxyVideo ? [this.gridProxyVideo] : [])]) v.pause();
     this.drawThumbnails(true);
     this.startFrameUpdates();
   },

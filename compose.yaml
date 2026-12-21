@@ -14,7 +14,11 @@ services:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
       DRIVE_GAP_SECONDS: ${DRIVE_GAP_SECONDS:-300}
-      HLS_CACHE_MAX_BYTES: ${HLS_CACHE_MAX_BYTES:-2147483648}
+      HLS_CACHE_MAX_BYTES: ${HLS_CACHE_MAX_BYTES:-8589934592}
+      TRANSCODE_HW: ${TRANSCODE_HW:-auto}
+    # Optional: pass through Intel/AMD GPU for hardware-accelerated mobile & 3x2 grid HLS streams.
+    # devices:
+    #   - /dev/dri:/dev/dri
     volumes:
       # The folder holding RecentClips / SavedClips / SentryClips. Read-only:
       # Glovebox Library never modifies or deletes your source footage.
